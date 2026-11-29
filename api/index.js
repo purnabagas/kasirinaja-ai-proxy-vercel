@@ -59,14 +59,16 @@
 'use strict';
 
 // --- Model AI (hanya di sini; aplikasi tidak tahu) -------------------------
-// CATATAN PENTING (dicek 29 Nov 2026): Google mengumumkan
-// `gemini-2.5-flash-image` berhenti pada 15 Mar 2027; pengganti yang
-// ditunjuk Google adalah `gemini-3.1-flash-lite-image` (lebih murah:
-// ~$0,0336/gambar 1K). Saat deploy, CEK nama model di halaman harga
-// Gemini — bila 2.5-flash-image sudah tidak tersedia, ganti SATU
-// baris IMAGE_MODEL di bawah ini (tidak ada kode lain yang berubah).
-const TEXT_MODEL = 'gemini-2.5-flash';
-const IMAGE_MODEL = 'gemini-2.5-flash-image';
+// CATATAN PENTING (dicek 30 Nov 2026): Google MENUTUP model 2.5 untuk
+// pengguna/proyek BARU — `gemini-2.5-flash` dan `gemini-2.5-flash-image`
+// mengembalikan HTTP 404 "no longer available to new users" (diumumkan
+// 18 Sep 2026). Pengganti yang bekerja dengan kunci baru: teks memakai
+// `gemini-3.6-flash`, gambar memakai `gemini-3.1-flash-lite-image`
+// (pengganti resmi 2.5-flash-image, ~$0,0336/gambar 1K). Bila model
+// berubah lagi, ganti lewat env GEMINI_TEXT_MODEL / GEMINI_IMAGE_MODEL
+// (tanpa ubah kode) atau SATU baris di bawah ini.
+const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.6-flash';
+const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image';
 
 const GEMINI_API_BASE_URL_DEFAULT =
   'https://generativelanguage.googleapis.com';
