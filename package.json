@@ -1,0 +1,1 @@
+{"description":"Proxy AI KasirInAja (Vercel Serverless Functions) — kunci Gemini hanya sebagai Environment Variable, tidak pernah ada di APK.","engines":{"node":">=18"},"name":"kasirinaja-ai-proxy-vercel","private":true,"scripts":{"test":"node test/local-test.mjs"},"version":"1.0.0"}

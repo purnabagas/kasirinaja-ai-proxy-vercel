@@ -1,0 +1,108 @@
+# Proxy AI KasirInAja — versi Vercel
+
+Port **setia** dari proxy Cloudflare Workers (`../ai-proxy/src/index.ts`).
+Logika ke-13 endpoint, prompt Gemini, format request/response, dan pesan
+error **tidak diubah** — hanya adaptor platform yang berbeda. Aplikasi
+KasirInAja tidak perlu diubah selain mengganti URL dasar
+(`AI_PROXY_BASE_URL` di `client/src/utils/ai.ts`).
+
+| | Cloudflare Workers | Vercel (folder ini) |
+|---|---|---|
+| Kunci Gemini | Worker Secret `GEMINI_API_KEY` | Environment Variable `GEMINI_API_KEY` |
+| Penghitung batas harian | KV `AI_LIMITS` (global) | Map in-memory per instance (lihat batasan) |
+| Runtime | Workers | Node.js 18+ (bukan Edge) |
+| File utama | `src/index.ts` | `api/index.js` |
+
+## Endpoint (sama persis seperti kontrak)
+
+`POST {base}/{endpoint}` — header `Content-Type: application/json` saja.
+Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
+
+`product-complete`, `sales-analysis`, `menu-import`,
+`online-orders-import`, `assistant-chat`, `receipt-expense`,
+`stock-forecast`, `bundle-suggestions`, `revenue-forecast`, `promo-text`,
+`price-suggestion`, `anomaly-alerts`, `product-photo-cleanup`.
+
+## Cara deploy
+
+1. **Buat repo GitHub baru** (mis. `kasir-in-aja-ai-proxy-vercel`) dan
+   upload isi folder ini (`api/`, `vercel.json`, `package.json`, README).
+   **JANGAN PERNAH menulis kunci Gemini di file/repo mana pun.**
+2. Buka [vercel.com](https://vercel.com) → **Add New → Project** →
+   **Import** repo itu → **Deploy**.
+   - Framework Preset: **Other** (bukan Next.js).
+   - Root Directory: biarkan `/` (folder ini adalah root repo).
+3. **Pasang kunci (WAJIB, sebelum AI bisa dipakai):**
+   Project → **Settings → Environment Variables** → tambah:
+   - Name: `GEMINI_API_KEY`
+   - Value: tempel kunci Gemini dari AI Studio (ikon salin — jangan
+     ketik manual). Satu kunci untuk Production + Preview + Development
+     (centang ketiganya).
+   - **Save** → **Deployments → ⋯ → Redeploy** (Environment Variable
+     baru hanya berlaku setelah deploy ulang).
+4. Catat URL hasil deploy, contoh:
+   `https://kasir-in-aja-ai-proxy-vercel.vercel.app`
+5. **Di aplikasi:** ganti `AI_PROXY_BASE_URL` di
+   `client/src/utils/ai.ts` menjadi URL itu (tanpa `/` di akhir) →
+   build APK baru (versi berikut). Aplikasi versi lama tetap mengarah
+   ke Cloudflare dan tidak rusak.
+
+Opsional (bila mau ubah batas tanpa ubah kode — default 50/50/1000):
+`DAILY_IMAGE_LIMIT`, `DAILY_ANALYSIS_LIMIT`,
+`GLOBAL_DAILY_IMAGE_LIMIT`, `GLOBAL_DAILY_ANALYSIS_LIMIT`.
+
+## Cara tes
+
+```bash
+# Tanpa kunci (sebelum pasang GEMINI_API_KEY) — harus 503:
+curl -s -X POST https://<domain-vercel>/sales-analysis \
+  -H 'Content-Type: application/json' \
+  -d '{"storeId":"test","period":"7d","transactions":[]}'
+# -> {"error":"not_configured","message":"Fitur AI belum diaktifkan — proxy AI masih disiapkan. Coba lagi nanti."}
+
+# Setelah kunci dipasang + redeploy — harus jawaban analisis JSON:
+curl -s -X POST https://<domain-vercel>/sales-analysis \
+  -H 'Content-Type: application/json' \
+  -d '{"storeId":"default","period":"7d","transactionCount":10,"revenue":500000,"topProducts":[]}'
+
+# Bukan POST -> 405; path tidak dikenal -> 404:
+curl -s https://<domain-vercel>/sales-analysis
+curl -s -X POST https://<domain-vercel>/tidak-ada -H 'Content-Type: application/json' -d '{}'
+```
+
+Tes lokal (tanpa Gemini sungguhan, tanpa biaya):
+
+```bash
+npm test
+# 9 tes: 405/204/404/503/400, analisis OK (mock), batas harian 429, validasi.
+```
+
+## Batasan yang jujur — baca sebelum memakai
+
+1. **Batas harian jadi per-instance, bukan global.** Di Cloudflare,
+   penghitung tersimpan di KV sehingga 50 gambar + 50 analisis per
+   toko per hari dan rem global 1000/hari berlaku untuk semua instance.
+   Di Vercel (paket gratis), penghitung hanya di memori tiap instance
+   function dan hilang saat cold start / instance diganti. Akibatnya
+   satu toko bisa lolos batas bila request-nya tersebar ke beberapa
+   instance, dan rem global 1000/hari tidak lagi mengunci total
+   pemakaian. **Ini batasan yang diterima pemilik.** Bila nanti butuh
+   batas global yang ketat, tambahkan penyimpanan eksternal (mis.
+   Vercel KV / Upstash Redis) — tidak termasuk dalam port ini.
+2. **Durasi function maks 60 detik (paket Hobby).** `vercel.json`
+   sudah memasang `maxDuration: 60` (maksimal di Hobby). Timeout
+   internal endpoint tetap seperti aslinya (gambar 80 dtk, impor menu
+   100 dtk), tapi Vercel bisa memotong duluan: impor menu dan pembuatan
+   gambar yang lambat bisa gagal di Hobby dan butuh paket Pro
+   (maks 300 dtk) bila sering terjadi. Endpoint teks (25 dtk) aman.
+3. **Cold start.** Panggilan pertama setelah function lama tidak
+   dipakai bisa lambat beberapa detik — aplikasi sudah punya timeout
+   sendiri (teks 30 dtk, gambar 90 dtk).
+4. **Model gambar berhenti 15 Mar 2027.** `gemini-2.5-flash-image`
+   dijadwalkan berhenti; pengganti `gemini-3.1-flash-lite-image` —
+   ganti satu baris `IMAGE_MODEL` di `api/index.js` bila sudah tidak
+   tersedia (aplikasi tidak perlu rebuild).
+5. **Tanpa billing Google, kuota gratis yang berlaku.** Tanpa billing
+   di Google Cloud, pemakaian berhenti saat kuota gratis habis (tidak
+   ada tagihan). Batas proxy (50/50 per toko per hari) tetap ditegakkan
+   seperti di atas.
