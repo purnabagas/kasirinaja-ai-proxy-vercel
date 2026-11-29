@@ -111,8 +111,10 @@ function sendJson(res, data, status = 200) {
 }
 
 /** Pesan error sopan (Bahasa Indonesia) — TIDAK PERNAH error mentah. */
-function sendError(res, code, message, status) {
-  sendJson(res, { error: code, message }, status);
+function sendError(res, code, message, status, detail) {
+  const body = { error: code, message };
+  if (detail) body.detail = detail;
+  sendJson(res, body, status);
 }
 
 function sendOptions(res) {
@@ -148,8 +150,8 @@ const ERR_NOT_CONFIGURED = (res) =>
     'Fitur AI belum diaktifkan — proxy AI masih disiapkan. Coba lagi nanti.',
     503
   );
-const ERR_AI_FAILED = (res) =>
-  sendError(res, 'ai_failed', 'AI gagal menjawab. Coba lagi sebentar lagi.', 502);
+const ERR_AI_FAILED = (res, detail) =>
+  sendError(res, 'ai_failed', 'AI gagal menjawab. Coba lagi sebentar lagi.', 502, detail);
 const ERR_TIMEOUT = (res) =>
   sendError(
     res,
@@ -1229,7 +1231,7 @@ async function handler(req, res) {
       if (err instanceof GeminiTimeoutError) return ERR_TIMEOUT(res);
       if (err instanceof GeminiApiError) {
         if (err.message === 'not_configured') return ERR_NOT_CONFIGURED(res);
-        return ERR_AI_FAILED(res);
+        return ERR_AI_FAILED(res, err.message);
       }
       // Error tak terduga: jangan bocorkan isinya ke klien.
       return ERR_AI_FAILED(res);
