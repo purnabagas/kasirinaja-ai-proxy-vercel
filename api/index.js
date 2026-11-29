@@ -67,9 +67,12 @@
 // `gemini-3.1-flash-lite-image` (pengganti resmi 2.5-flash-image,
 // ~$0,0336/gambar 1K). CATATAN: `gemini-3.6-flash` dicoba 30 Nov 00:17
 // dan SELALU timeout (504, >25 dtk) — model terbaru terlalu sibuk.
-// Bila model berubah lagi, ganti lewat env GEMINI_TEXT_MODEL /
-// GEMINI_IMAGE_MODEL (tanpa ubah kode) atau SATU baris di bawah ini.
-const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.5-flash-lite';
+// `gemini-3.5-flash-lite` menjawab 1× lalu 429 (kuota gratis model itu
+// habis/0 untuk kunci baru) — dicoba 30 Nov 00:21–00:27. Kini memakai
+// `gemini-3.5-flash` (model penuh, kuota terpisah). Bila model berubah
+// lagi, ganti lewat env GEMINI_TEXT_MODEL / GEMINI_IMAGE_MODEL (tanpa
+// ubah kode) atau SATU baris di bawah ini.
+const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.5-flash';
 const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image';
 
 const GEMINI_API_BASE_URL_DEFAULT =
