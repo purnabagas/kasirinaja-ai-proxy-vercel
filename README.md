@@ -23,6 +23,16 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
 `stock-forecast`, `bundle-suggestions`, `revenue-forecast`, `promo-text`,
 `price-suggestion`, `anomaly-alerts`, `product-photo-cleanup`.
 
+> 30 Nov 2026 — GAMBAR KEMBALI, via Cloudflare Workers AI (gratis):
+> `product-complete` menghasilkan foto produk lagi dan
+> `product-photo-cleanup` aktif lagi. Teks tetap Gemini; gambar pindah
+> dari Gemini ke Cloudflare karena model gambar Gemini tidak punya kuota
+> gratis (butuh billing ~Rp550/gambar). Cloudflare gratis 10.000
+> neuron/hari (~57–173 gambar/hari) dengan model FLUX.1 schnell
+> (text-to-image) + SD 1.5 img2img (rapikan foto). Butuh env
+> `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` (token izin Workers
+> AI Read + Edit). Total 13 endpoint.
+
 ## Cara deploy
 
 1. **Buat repo GitHub baru** (mis. `kasir-in-aja-ai-proxy-vercel`) dan
@@ -38,6 +48,11 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
    - Value: tempel kunci Gemini dari AI Studio (ikon salin — jangan
      ketik manual). Satu kunci untuk Production + Preview + Development
      (centang ketiganya).
+   - Name: `CLOUDFLARE_ACCOUNT_ID` — Value: Account ID dari
+     dash.cloudflare.com (sidebar kanan) atau halaman Workers AI → REST API.
+   - Name: `CLOUDFLARE_API_TOKEN` — Value: API Token dengan izin
+     Workers AI Read + Edit (buat di dash.cloudflare.com → My Profile →
+     API Tokens → Create Token → pakai template Workers AI).
    - **Save** → **Deployments → ⋯ → Redeploy** (Environment Variable
      baru hanya berlaku setelah deploy ulang).
 4. Catat URL hasil deploy, contoh:
