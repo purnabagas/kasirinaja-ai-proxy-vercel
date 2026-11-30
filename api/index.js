@@ -2,11 +2,13 @@
 // Proxy AI KasirInAja — Vercel Serverless Functions (Node, gratis).
 //
 // Port SETIA dari versi Cloudflare Workers di ../ai-proxy/src/index.ts
-// (1.287 baris). Logika endpoint, prompt Gemini, format request/response,
+// (1.287 baris). Logika endpoint, prompt, format request/response,
 // dan pesan error TIDAK DIUBAH — hanya adaptor platform yang berbeda:
 //
 //  - `env.GEMINI_API_KEY` (Workers)  -> `process.env.GEMINI_API_KEY`
-//    (Environment Variable di dashboard Vercel).
+//    (Environment Variable di dashboard Vercel) — kini hanya fallback
+//    teks; teks utama lewat Cloudflare (`CLOUDFLARE_ACCOUNT_ID` +
+//    `CLOUDFLARE_API_TOKEN`, env yang sama).
 //  - KV Cloudflare AI_LIMITS         -> Map in-memory per instance.
 //    BATASAN JUJUR: di Vercel, penghitung batas harian hidup di memori
 //    tiap instance function dan HILANG saat cold start / instance baru.
@@ -21,10 +23,14 @@
 //  - Kunci Gemini TIDAK PERNAH ada di file ini, di repo, atau di APK.
 //    Kunci HANYA dibaca dari `process.env.GEMINI_API_KEY` (Environment
 //    Variable Vercel). Jangan pernah menulis kunci asli di file mana pun.
+//  - Sama untuk API Token Cloudflare: HANYA dari
+//    `process.env.CLOUDFLARE_API_TOKEN`. Jangan pernah menulis token
+//    asli di file mana pun.
 //  - Nama model AI HANYA ada di file ini — aplikasi tidak tahu model
 //    apa yang dipakai, supaya ganti model tidak butuh rebuild aplikasi.
-//  - Foto / data toko TIDAK DISIMPAN: diteruskan ke Gemini untuk satu
-//    panggilan, lalu dibuang. Yang disimpan (di memori, maks. 1 hari)
+//  - Foto / data toko TIDAK DISIMPAN: diteruskan ke model AI
+//    (Cloudflare, atau Gemini bila fallback) untuk satu panggilan,
+//    lalu dibuang. Yang disimpan (di memori, maks. 1 hari)
 //    hanya PENGHITUNG batas pemakaian (angka saja, tanpa isi data).
 //  - Jangan pernah mencatat (log) isi foto, isi data toko, atau kunci.
 //
@@ -59,21 +65,27 @@
 'use strict';
 
 // --- Model AI (hanya di sini; aplikasi tidak tahu) -------------------------
-// TEKS memakai Gemini (`gemini-3.5-flash`, via GEMINI_API_KEY — kuota
-// gratis proyek Cahaya, terbukti jalan 30 Nov 2026).
-// GAMBAR memakai Cloudflare Workers AI (GRATIS, 10.000 neuron/hari):
-//  - text-to-image: `@cf/black-forest-labs/flux-1-schnell` (FLUX.1 schnell)
-//  - image-to-image: `@cf/runwayml/stable-diffusion-v1-5-img2img` (SD 1.5)
-//  Alasan pindah (30 Nov 2026): model gambar Gemini TIDAK PUNYA kuota
-//  gratis sama sekali — butuh billing (~Rp550/gambar). Cloudflare
-//  gratis ~57–173 gambar/hari (tergantung ukuran/langkah), tanpa kartu.
+// TEKS memakai Cloudflare Workers AI (GRATIS, 10.000 neuron/hari):
+//  - teks biasa: `@cf/meta/llama-3.1-8b-instruct` (Llama 3.1 8B)
+//  - baca foto (impor menu/struk/pesanan): `@cf/meta/llama-3.2-11b-vision-instruct`
+//  Alasan pindah (30 Nov 2026): kuota gratis Gemini (~20 req/hari/model)
+//  habis/overload (429/503) — endpoint teks menjawab 502. Cloudflare
+//  gratis 10.000 neuron/hari, tanpa kartu.
+//  FALLBACK: bila Cloudflare gagal (bukan timeout) dan GEMINI_API_KEY
+//  ada, teks dicoba sekali lagi lewat Gemini (`gemini-3.5-flash`).
 //  Butuh env CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN (token dengan
 //  izin Workers AI Read + Edit). Bila model berubah lagi, ganti lewat
 //  env di bawah (tanpa ubah kode) atau SATU baris di sini.
+// GAMBAR memakai Cloudflare Workers AI (GRATIS, 10.000 neuron/hari):
+//  - text-to-image: `@cf/black-forest-labs/flux-1-schnell` (FLUX.1 schnell)
+//  - image-to-image: `@cf/black-forest-labs/flux-2-klein-4b` (FLUX-2, multipart)
 const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.5-flash';
-// IMAGE_MODEL (Gemini) TIDAK LAGI DIPAKAI untuk gambar — dipertahankan
-// sebagai cadangan bila suatu saat kembali ke Gemini.
 const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image';
+const CF_TEXT_MODEL =
+  process.env.CLOUDFLARE_TEXT_MODEL || '@cf/meta/llama-3.1-8b-instruct';
+const CF_VISION_MODEL =
+  process.env.CLOUDFLARE_VISION_MODEL ||
+  '@cf/meta/llama-3.2-11b-vision-instruct';
 const CF_TEXT2IMG_MODEL =
   process.env.CLOUDFLARE_TEXT2IMG_MODEL ||
   '@cf/black-forest-labs/flux-1-schnell';
@@ -418,27 +430,10 @@ function geminiTextPart(parts) {
   return null;
 }
 
-function geminiImagePart(parts) {
-  if (!Array.isArray(parts)) return null;
-  for (const part of parts) {
-    if (!isRecord(part)) continue;
-    const inline = part.inlineData;
-    if (
-      isRecord(inline) &&
-      typeof inline.mimeType === 'string' &&
-      typeof inline.data === 'string' &&
-      inline.mimeType.startsWith('image/') &&
-      inline.data.length > 0
-    ) {
-      return { mimeType: inline.mimeType, data: inline.data };
-    }
-  }
-  return null;
-}
-
-// --- Panggilan ke Cloudflare Workers AI (gambar, GRATIS) -------------------
-// Dipakai HANYA untuk gambar (product-complete + product-photo-cleanup).
-// Teks tetap lewat Gemini. Workers AI dipanggil lewat REST API publik
+// --- Panggilan ke Cloudflare Workers AI (gambar + teks, GRATIS) ------------
+// Dipakai untuk gambar (product-complete + product-photo-cleanup) dan
+// — sejak 30 Nov 2026 — SEMUA teks (callCloudflareText di bawah).
+// Workers AI dipanggil lewat REST API publik
 // (bukan binding Worker), jadi proxy Vercel ini hanya perlu Account ID +
 // API Token sebagai env. Respons: JSON {success, result:{image:"<base64
 // JPEG>"}}. Batas gratis: 10.000 neuron/hari (reset 00:00 UTC) —
@@ -599,6 +594,126 @@ async function callCloudflareFlux2Edit(env, opts) {
   return { mimeType: 'image/jpeg', data: image };
 }
 
+// --- Panggilan teks ke Cloudflare Workers AI (GRATIS) ----------------------
+// Dipakai SEMUA endpoint teks (dulu Gemini — kuota gratisnya habis).
+// Teks biasa: Llama 3.1 8B Instruct; baca foto: Llama 3.2 11B Vision.
+// Dipanggil lewat REST API publik (sama seperti gambar): POST
+// /accounts/{id}/ai/run/{model} dengan Bearer token.
+// Respons: JSON {success, result:{response:"..."}}.
+// max_tokens 4096: default Cloudflare hanya 256 token — terlalu pendek
+// untuk JSON analisis / impor menu. Mengembalikan string jawaban mentah;
+// pemanggil mengurai JSON-nya sendiri (extractJson).
+async function callCloudflareText(env, opts) {
+  const accountId = env.CLOUDFLARE_ACCOUNT_ID;
+  const token = env.CLOUDFLARE_API_TOKEN;
+  if (
+    !accountId ||
+    accountId.trim().length === 0 ||
+    !token ||
+    token.trim().length === 0
+  ) {
+    throw new CloudflareApiError('not_configured');
+  }
+  const hasPhotos = Array.isArray(opts.photos) && opts.photos.length > 0;
+  const model = hasPhotos ? CF_VISION_MODEL : CF_TEXT_MODEL;
+  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId.trim()}/ai/run/${model}`;
+  let messages;
+  if (hasPhotos) {
+    const content = [{ type: 'text', text: opts.prompt }];
+    for (const photo of opts.photos) {
+      content.push({
+        type: 'image_url',
+        image_url: { url: `data:${photo.mimeType};base64,${photo.data}` },
+      });
+    }
+    messages = [{ role: 'user', content }];
+  } else {
+    messages = [{ role: 'user', content: opts.prompt }];
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token.trim()}`,
+      },
+      body: JSON.stringify({
+        messages,
+        temperature: opts.temperature ?? 0.2,
+        max_tokens: 4096,
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new CloudflareTimeoutError('Cloudflare terlalu lama menjawab.');
+    }
+    throw new CloudflareApiError('Cloudflare tidak dapat dihubungi.');
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) {
+    throw new CloudflareApiError(`Cloudflare menjawab HTTP ${res.status}.`);
+  }
+  let payload;
+  try {
+    payload = await res.json();
+  } catch {
+    throw new CloudflareApiError('Jawaban Cloudflare tidak berbentuk JSON.');
+  }
+  if (!isRecord(payload) || payload.success === false) {
+    const firstErr =
+      Array.isArray(payload?.errors) && payload.errors.length > 0
+        ? payload.errors[0]
+        : null;
+    const msg =
+      isRecord(firstErr) && typeof firstErr.message === 'string'
+        ? firstErr.message
+        : 'Cloudflare menolak permintaan teks.';
+    throw new CloudflareApiError(msg);
+  }
+  const result = payload.result;
+  const response =
+    typeof result === 'string'
+      ? result
+      : isRecord(result) && typeof result.response === 'string'
+        ? result.response
+        : null;
+  if (!response || response.trim().length === 0) {
+    throw new CloudflareApiError('Cloudflare tidak memberi jawaban teks.');
+  }
+  return response;
+}
+
+/** Teks AI: Cloudflare dulu; bila gagal (BUKAN timeout) dan kunci
+ *  Gemini ada, coba Gemini sekali sebagai penyelamat. Timeout tidak
+ *  di-retry — dua kali timeout bisa melewati batas 60 dtk Vercel. */
+async function callTextModel(env, opts) {
+  try {
+    return await callCloudflareText(env, opts);
+  } catch (err) {
+    if (err instanceof CloudflareTimeoutError) throw err;
+    const key = env.GEMINI_API_KEY;
+    if (!key || key.trim().length === 0) throw err;
+    try {
+      const parts = await callGemini(env, {
+        kind: 'text',
+        timeoutMs: opts.timeoutMs,
+        prompt: opts.prompt,
+        photos: opts.photos,
+      });
+      const text = geminiTextPart(parts);
+      if (text) return text;
+    } catch {
+      // Abaikan — lempar error Cloudflare asal.
+    }
+    throw err;
+  }
+}
+
 // --- Handler endpoint --------------------------------------------------------
 
 // Lengkapi produk (TEKS SAJA — tanpa gambar).
@@ -613,15 +728,14 @@ async function handleProductComplete(body, ctx) {
   const categoryList =
     categories.length > 0 ? categories.join(', ') : 'Makanan, Minuman, Toping';
 
-  // Dua panggilan paralel: teks (Gemini — kategori/harga/deskripsi) +
+  // Dua panggilan paralel: teks (Cloudflare Llama — kategori/harga/deskripsi) +
   // gambar (Cloudflare Workers AI FLUX — gratis). Teks boleh gagal
   // (pakai nilai default), tapi gambar WAJIB ada: aplikasi menolak
   // respons bila imageDataUrl bukan data URL yang valid.
   const textPromise =
     mode === 'complete'
       ? ctx
-          .gemini({
-            kind: 'text',
+          .text({
             timeoutMs: 25_000,
             prompt:
               'Kamu asisten kasir warung makan Indonesia. ' +
@@ -631,8 +745,7 @@ async function handleProductComplete(body, ctx) {
               'priceEstimate = perkiraan harga jual wajar dalam rupiah (angka saja, tanpa titik/koma, contoh 15000). ' +
               'description = deskripsi singkat yang menggugah selera, Bahasa Indonesia, maks 200 karakter.',
           })
-          .then((parts) => {
-            const text = geminiTextPart(parts);
+          .then((text) => {
             const parsed = text ? extractJson(text) : null;
             if (!isRecord(parsed)) return null;
             const category = asNonEmptyString(parsed.category);
@@ -678,8 +791,7 @@ async function handleProductComplete(body, ctx) {
 }
 
 async function handleSalesAnalysis(body, ctx) {
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 25_000,
     prompt:
       'Kamu analis penjualan warung makan Indonesia. ' +
@@ -692,9 +804,8 @@ async function handleSalesAnalysis(body, ctx) {
       'Jangan mengarang angka yang tidak ada di data. ' +
       `DATA: ${JSON.stringify(body).slice(0, 12_000)}`,
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
-  if (!isRecord(parsed)) throw new GeminiApiError('Jawaban analisis kosong.');
+  if (!isRecord(parsed)) throw new CloudflareApiError('Jawaban analisis kosong.');
   return {
     summary:
       typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
@@ -730,8 +841,7 @@ async function handleMenuImport(body, ctx) {
   const categories = asStringArray(body.categories);
   const categoryList =
     categories.length > 0 ? categories.join(', ') : 'Makanan, Minuman, Toping';
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 100_000,
     photos: photos,
     prompt:
@@ -746,10 +856,9 @@ async function handleMenuImport(body, ctx) {
       'Jangan mengarang produk atau harga yang tidak ada di foto. ' +
       'Maks 50 item — bila lebih, ambil 50 yang paling jelas.',
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
   if (!isRecord(parsed) || !Array.isArray(parsed.items)) {
-    throw new GeminiApiError('Jawaban impor menu kosong.');
+    throw new CloudflareApiError('Jawaban impor menu kosong.');
   }
   const items = parsed.items
     .filter((e) => isRecord(e))
@@ -811,8 +920,7 @@ async function handleOnlineOrdersImport(body, ctx) {
     throw new Error('bad_request:photos');
   }
   const platformHint = asNonEmptyString(body.platform);
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 60_000,
     photos: photos,
     prompt:
@@ -835,10 +943,9 @@ async function handleOnlineOrdersImport(body, ctx) {
       'Jangan mengarang angka yang tidak ada di laporan. ' +
       (emailText ? `TEKS EMAIL LAPORAN: ${emailText.slice(0, 12_000)}` : ''),
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
   if (!isRecord(parsed) || !Array.isArray(parsed.entries)) {
-    throw new GeminiApiError('Jawaban impor pesanan kosong.');
+    throw new CloudflareApiError('Jawaban impor pesanan kosong.');
   }
   const allowedPlatforms = new Set(['GoFood', 'GrabFood', 'ShopeeFood']);
   const entries = parsed.entries
@@ -885,8 +992,7 @@ async function handleOnlineOrdersImport(body, ctx) {
 async function handleAssistantChat(body, ctx) {
   const question = asNonEmptyString(body.question);
   if (!question) throw new Error('bad_request:question');
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 25_000,
     prompt:
       'Kamu Asisten Kasir — asisten warung makan Indonesia yang ramah. ' +
@@ -897,13 +1003,12 @@ async function handleAssistantChat(body, ctx) {
       `PERTANYAAN: ${question.slice(0, 1000)} ` +
       `DATA TOKO: ${JSON.stringify(body.context ?? {}).slice(0, 8000)}`,
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
   const answer =
     isRecord(parsed) && typeof parsed.answer === 'string'
       ? parsed.answer.trim()
       : '';
-  if (!answer) throw new GeminiApiError('Jawaban asisten kosong.');
+  if (!answer) throw new CloudflareApiError('Jawaban asisten kosong.');
   return { answer: answer.slice(0, 4000) };
 }
 
@@ -916,8 +1021,7 @@ async function handleReceiptExpense(body, ctx) {
   if (photos.some((p) => p === null)) {
     throw new Error('bad_request:photos');
   }
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 60_000,
     photos: photos,
     prompt:
@@ -930,10 +1034,9 @@ async function handleReceiptExpense(body, ctx) {
       'note = nama toko / isi belanja singkat (boleh kosong). ' +
       'Satu entri per struk. Jangan mengarang angka yang tidak ada di struk.',
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
   if (!isRecord(parsed) || !Array.isArray(parsed.entries)) {
-    throw new GeminiApiError('Jawaban baca struk kosong.');
+    throw new CloudflareApiError('Jawaban baca struk kosong.');
   }
   const allowed = new Set(['Bahan', 'Gas', 'Listrik', 'Lainnya']);
   const entries = parsed.entries
@@ -960,8 +1063,7 @@ async function handleReceiptExpense(body, ctx) {
 async function handleStockForecast(body, ctx) {
   const products = Array.isArray(body.products) ? body.products : [];
   if (products.length === 0) throw new Error('bad_request:products');
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 25_000,
     prompt:
       'Kamu penasihat stok warung makan Indonesia. Dari data produk ' +
@@ -974,10 +1076,9 @@ async function handleStockForecast(body, ctx) {
       'Urutkan dari yang paling mendesak. Maks 20 produk. ' +
       `DATA: ${JSON.stringify(products).slice(0, 8000)}`,
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
   if (!isRecord(parsed) || !Array.isArray(parsed.forecasts)) {
-    throw new GeminiApiError('Jawaban prediksi stok kosong.');
+    throw new CloudflareApiError('Jawaban prediksi stok kosong.');
   }
   const forecasts = parsed.forecasts
     .filter((e) => isRecord(e))
@@ -1006,8 +1107,7 @@ async function handleStockForecast(body, ctx) {
 }
 
 async function handleBundleSuggestions(body, ctx) {
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 25_000,
     prompt:
       'Kamu penasihat menu warung makan Indonesia. Dari data barang yang ' +
@@ -1019,10 +1119,9 @@ async function handleBundleSuggestions(body, ctx) {
       'note = alasan singkat kenapa paket ini laku. Maks 5 paket. ' +
       `DATA: ${JSON.stringify(body).slice(0, 8000)}`,
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
   if (!isRecord(parsed) || !Array.isArray(parsed.bundles)) {
-    throw new GeminiApiError('Jawaban saran paket kosong.');
+    throw new CloudflareApiError('Jawaban saran paket kosong.');
   }
   const bundles = parsed.bundles
     .filter((e) => isRecord(e))
@@ -1043,8 +1142,7 @@ async function handleBundleSuggestions(body, ctx) {
 }
 
 async function handleRevenueForecast(body, ctx) {
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 25_000,
     prompt:
       'Kamu peramal omzet warung makan Indonesia. Dari deret omzet harian ' +
@@ -1056,10 +1154,9 @@ async function handleRevenueForecast(body, ctx) {
       'Jangan mengarang — bila data terlalu sedikit, nextWeek/nextMonth boleh 0 dengan confidence "rendah". ' +
       `DATA: ${JSON.stringify(body).slice(0, 8000)}`,
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
   if (!isRecord(parsed) || !isRecord(parsed.forecast)) {
-    throw new GeminiApiError('Jawaban ramalan omzet kosong.');
+    throw new CloudflareApiError('Jawaban ramalan omzet kosong.');
   }
   const forecast = parsed.forecast;
   const num = (v) =>
@@ -1080,8 +1177,7 @@ async function handleRevenueForecast(body, ctx) {
 
 async function handlePromoText(body, ctx) {
   const storeName = asNonEmptyString(body.storeName) ?? 'toko saya';
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 25_000,
     prompt:
       'Kamu penulis promo warung makan Indonesia yang ramah dan merakyat. ' +
@@ -1093,14 +1189,13 @@ async function handlePromoText(body, ctx) {
       'imageIdea = ide foto/gambar untuk menemani caption (1 kalimat). ' +
       `DATA: ${JSON.stringify(body).slice(0, 6000)}`,
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
   if (
     !isRecord(parsed) ||
     typeof parsed.caption !== 'string' ||
     parsed.caption.trim().length === 0
   ) {
-    throw new GeminiApiError('Jawaban teks promo kosong.');
+    throw new CloudflareApiError('Jawaban teks promo kosong.');
   }
   return {
     caption: parsed.caption.trim().slice(0, 500),
@@ -1114,8 +1209,7 @@ async function handlePromoText(body, ctx) {
 async function handlePriceSuggestion(body, ctx) {
   const products = Array.isArray(body.products) ? body.products : [];
   if (products.length === 0) throw new Error('bad_request:products');
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 25_000,
     prompt:
       'Kamu penasihat harga warung makan Indonesia. Dari data produk ' +
@@ -1128,10 +1222,9 @@ async function handlePriceSuggestion(body, ctx) {
       'Maks 20 produk. Jangan mengarang harga modal. ' +
       `DATA: ${JSON.stringify(products).slice(0, 8000)}`,
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
   if (!isRecord(parsed) || !Array.isArray(parsed.suggestions)) {
-    throw new GeminiApiError('Jawaban saran harga kosong.');
+    throw new CloudflareApiError('Jawaban saran harga kosong.');
   }
   const suggestions = parsed.suggestions
     .filter((e) => isRecord(e))
@@ -1169,8 +1262,7 @@ async function handlePriceSuggestion(body, ctx) {
 }
 
 async function handleAnomalyAlerts(body, ctx) {
-  const parts = await ctx.gemini({
-    kind: 'text',
+  const text = await ctx.text({
     timeoutMs: 25_000,
     prompt:
       'Kamu pengawas transaksi warung makan Indonesia. Dari ringkasan ' +
@@ -1185,10 +1277,9 @@ async function handleAnomalyAlerts(body, ctx) {
       'Bila tidak ada yang janggal, kembalikan {"alerts": []} — jangan mengarang. ' +
       `DATA: ${JSON.stringify(body).slice(0, 8000)}`,
   });
-  const text = geminiTextPart(parts);
   const parsed = text ? extractJson(text) : null;
   if (!isRecord(parsed) || !Array.isArray(parsed.alerts)) {
-    throw new GeminiApiError('Jawaban peringatan kosong.');
+    throw new CloudflareApiError('Jawaban peringatan kosong.');
   }
   const alerts = parsed.alerts
     .filter((e) => isRecord(e))
@@ -1376,9 +1467,16 @@ async function handler(req, res) {
 
     const env = getEnv();
 
-    // Kunci belum dipasang → 503 sopan (aplikasi menampilkan pesan
-    // "belum diaktifkan").
-    if (!env.GEMINI_API_KEY || env.GEMINI_API_KEY.trim().length === 0) {
+    // Kredensial Cloudflare belum dipasang → 503 sopan (aplikasi
+    // menampilkan pesan "belum diaktifkan"). Teks + gambar kini
+    // sama-sama lewat Cloudflare; kunci Gemini hanya fallback teks
+    // dan tidak lagi wajib.
+    if (
+      !env.CLOUDFLARE_ACCOUNT_ID ||
+      env.CLOUDFLARE_ACCOUNT_ID.trim().length === 0 ||
+      !env.CLOUDFLARE_API_TOKEN ||
+      env.CLOUDFLARE_API_TOKEN.trim().length === 0
+    ) {
       return ERR_NOT_CONFIGURED(res);
     }
 
@@ -1409,7 +1507,8 @@ async function handler(req, res) {
 
     const ctx = {
       env,
-      gemini: (opts) => callGemini(env, opts),
+      // Teks: Cloudflare Workers AI dulu, fallback Gemini (callTextModel).
+      text: (opts) => callTextModel(env, opts),
       cloudflare: (opts) => callCloudflareImage(env, opts),
     };
     try {
