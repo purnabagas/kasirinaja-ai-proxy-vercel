@@ -26,6 +26,9 @@
 //  - Sama untuk API Token Cloudflare: HANYA dari
 //    `process.env.CLOUDFLARE_API_TOKEN`. Jangan pernah menulis token
 //    asli di file mana pun.
+//  - Sama untuk kunci Groq: HANYA dari `process.env.GROQ_API_KEY`.
+//    Groq dipakai untuk VISI (menu-import + receipt-expense) bila key
+//    dipasang; tanpa key, visi tetap lewat Cloudflare Gemma 4.
 //  - Nama model AI HANYA ada di file ini — aplikasi tidak tahu model
 //    apa yang dipakai, supaya ganti model tidak butuh rebuild aplikasi.
 //  - Foto / data toko TIDAK DISIMPAN: diteruskan ke model AI
@@ -67,7 +70,15 @@
 // --- Model AI (hanya di sini; aplikasi tidak tahu) -------------------------
 // TEKS memakai Cloudflare Workers AI (GRATIS, 10.000 neuron/hari):
 //  - teks biasa: `@cf/google/gemma-4-26b-a4b-it` (Gemma 4, MoE 26B/~4B aktif)
-//  - baca foto (impor menu/struk/pesanan): `@cf/google/gemma-4-26b-a4b-it` (sama — Vision)
+//  - baca foto (impor menu + baca struk): Groq
+//    `meta-llama/llama-4-scout-17b-16e-instruct` DULUAN bila GROQ_API_KEY
+//    ada (gratis, tercepat — 30 Nov 2026 ~15:51, perintah Purna: pakai
+//    yang terbaik dari daftar free API yang dia share); fallback
+//    Cloudflare Gemma 4 bila Groq gagal / key belum ada. Alasan pindah:
+//    Gemma 4 terlalu lambat untuk ekstraksi menu yang panjang —
+//    /menu-import timeout 504 di batas Vercel 60 dtk, sudah dites foto
+//    asli maupun diperkecil (bukan ukuran foto). Impor pesanan online
+//    (bila pakai foto) tetap lewat Cloudflare Gemma 4.
 //  Alasan pindah (30 Nov 2026): kuota gratis Gemini (~20 req/hari/model)
 //  habis/overload (429/503) — endpoint teks menjawab 502. Cloudflare
 //  gratis 10.000 neuron/hari, tanpa kartu.
@@ -120,6 +131,13 @@ const CF_IMG2IMG_MODEL =
   process.env.CLOUDFLARE_IMG2IMG_MODEL ||
   '@cf/black-forest-labs/flux-2-klein-4b';
 
+// Visi via Groq (GRATIS, tercepat) — API OpenAI-compatible.
+// Model bisa diganti lewat env GROQ_VISION_MODEL tanpa ubah kode.
+const GROQ_API_BASE_URL =
+  process.env.GROQ_API_BASE_URL || 'https://api.groq.com/openai/v1';
+const GROQ_VISION_MODEL =
+  process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
+
 const GEMINI_API_BASE_URL_DEFAULT =
   'https://generativelanguage.googleapis.com';
 
@@ -144,6 +162,7 @@ function getEnv() {
     GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
     CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID || '',
     CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN || '',
+    GROQ_API_KEY: process.env.GROQ_API_KEY || '',
     DAILY_IMAGE_LIMIT: process.env.DAILY_IMAGE_LIMIT,
     DAILY_ANALYSIS_LIMIT: process.env.DAILY_ANALYSIS_LIMIT,
     GLOBAL_DAILY_IMAGE_LIMIT: process.env.GLOBAL_DAILY_IMAGE_LIMIT,
@@ -770,6 +789,111 @@ async function callTextModel(env, opts) {
   }
 }
 
+// --- Panggilan visi ke Groq (GRATIS, tercepat) -----------------------------
+// Sejak 30 Nov 2026 ~15:51 (perintah Purna — pakai yang terbaik dari
+// daftar free API yang dia share): impor menu + baca struk lewat Groq
+// DULUAN bila GROQ_API_KEY dipasang. Groq (meta-llama/llama-4-scout)
+// inference-nya jauh lebih cepat dari Gemma 4 di Cloudflare; free tier
+// tanpa kartu (~1.000 request/hari, ~200K token/hari per model — cek
+// Limits di console Groq). API OpenAI-compatible:
+// POST {base}/chat/completions, jawaban di choices[0].message.content.
+// Bila Groq gagal (non-200 / jawaban kosong / timeout) ATAU key belum
+// dipasang, jatuh ke Cloudflare Gemma 4 seperti sebelumnya — perilaku
+// lama tidak berubah.
+
+class GroqTimeoutError extends Error {}
+class GroqApiError extends Error {}
+
+/** Satu panggilan visi ke Groq. Mengembalikan string jawaban mentah. */
+async function callGroqVision(env, opts) {
+  const apiKey = env.GROQ_API_KEY;
+  if (!apiKey || apiKey.trim().length === 0) {
+    throw new GroqApiError('not_configured');
+  }
+  const content = [{ type: 'text', text: opts.prompt }];
+  for (const photo of opts.photos ?? []) {
+    content.push({
+      type: 'image_url',
+      image_url: { url: `data:${photo.mimeType};base64,${photo.data}` },
+    });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+  let res;
+  try {
+    res = await fetch(`${GROQ_API_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey.trim()}`,
+      },
+      body: JSON.stringify({
+        model: GROQ_VISION_MODEL,
+        messages: [{ role: 'user', content }],
+        temperature: opts.temperature ?? 0.2,
+        max_tokens: 4096,
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new GroqTimeoutError('Groq terlalu lama menjawab.');
+    }
+    throw new GroqApiError('Groq tidak dapat dihubungi.');
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) {
+    throw new GroqApiError(`Groq menjawab HTTP ${res.status}.`);
+  }
+  let payload;
+  try {
+    payload = await res.json();
+  } catch {
+    throw new GroqApiError('Jawaban Groq tidak berbentuk JSON.');
+  }
+  const contentOut =
+    isRecord(payload) &&
+    Array.isArray(payload.choices) &&
+    payload.choices.length > 0 &&
+    isRecord(payload.choices[0]) &&
+    isRecord(payload.choices[0].message) &&
+    typeof payload.choices[0].message.content === 'string'
+      ? payload.choices[0].message.content
+      : null;
+  if (!contentOut || contentOut.trim().length === 0) {
+    throw new GroqApiError('Groq tidak memberi jawaban teks.');
+  }
+  return contentOut;
+}
+
+/** Anggaran waktu visi: Groq 25 dtk + Cloudflare 30 dtk = maks 55 dtk,
+ *  di bawah batas 60 dtk Vercel, supaya kegagalan menghasilkan JSON 504
+ *  yang sopan (ai_timeout), bukan FUNCTION_INVOCATION_TIMEOUT dari
+ *  platform. */
+const GROQ_VISION_TIMEOUT_MS = 25_000;
+const CF_VISION_FALLBACK_TIMEOUT_MS = 30_000;
+
+/** Visi: Groq dulu (cepat, gratis) bila key ada; gagal apa pun →
+ *  Cloudflare Gemma 4 (jalur lama). Tanpa key, langsung Cloudflare. */
+async function callVisionModel(env, opts) {
+  const key = env.GROQ_API_KEY;
+  if (key && key.trim().length > 0) {
+    try {
+      return await callGroqVision(env, {
+        ...opts,
+        timeoutMs: GROQ_VISION_TIMEOUT_MS,
+      });
+    } catch {
+      // Abaikan — jatuh ke Cloudflare di bawah.
+    }
+  }
+  return callCloudflareText(env, {
+    ...opts,
+    timeoutMs: CF_VISION_FALLBACK_TIMEOUT_MS,
+  });
+}
+
 // --- Handler endpoint --------------------------------------------------------
 
 // Lengkapi produk (TEKS SAJA — tanpa gambar).
@@ -897,7 +1021,7 @@ async function handleMenuImport(body, ctx) {
   const categories = asStringArray(body.categories);
   const categoryList =
     categories.length > 0 ? categories.join(', ') : 'Makanan, Minuman, Toping';
-  const text = await ctx.text({
+  const text = await ctx.vision({
     timeoutMs: 100_000,
     photos: photos,
     prompt:
@@ -1077,7 +1201,7 @@ async function handleReceiptExpense(body, ctx) {
   if (photos.some((p) => p === null)) {
     throw new Error('bad_request:photos');
   }
-  const text = await ctx.text({
+  const text = await ctx.vision({
     timeoutMs: 60_000,
     photos: photos,
     prompt:
@@ -1565,6 +1689,9 @@ async function handler(req, res) {
       env,
       // Teks: Cloudflare Workers AI dulu, fallback Gemini (callTextModel).
       text: (opts) => callTextModel(env, opts),
+      // Visi (menu-import + receipt-expense): Groq dulu, fallback
+      // Cloudflare Gemma 4 (callVisionModel).
+      vision: (opts) => callVisionModel(env, opts),
       cloudflare: (opts) => callCloudflareImage(env, opts),
     };
     try {
@@ -1584,6 +1711,11 @@ async function handler(req, res) {
       }
       if (err instanceof CloudflareTimeoutError) return ERR_TIMEOUT(res);
       if (err instanceof CloudflareApiError) {
+        if (err.message === 'not_configured') return ERR_NOT_CONFIGURED(res);
+        return ERR_AI_FAILED(res, err.message);
+      }
+      if (err instanceof GroqTimeoutError) return ERR_TIMEOUT(res);
+      if (err instanceof GroqApiError) {
         if (err.message === 'not_configured') return ERR_NOT_CONFIGURED(res);
         return ERR_AI_FAILED(res, err.message);
       }
