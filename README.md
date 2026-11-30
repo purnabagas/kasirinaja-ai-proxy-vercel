@@ -39,6 +39,11 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
 > → **Gemma 4 26B (`@cf/google/gemma-4-26b-a4b-it`) untuk teks + visi**
 > (terverifikasi ada di katalog resmi Cloudflare 30 Nov 2026; Gemma 3
 > 12B tidak dipakai — tidak ada di katalog, didepresiasi 30 Mei 2026).
+> Putaran 3 (30 Nov): Gemma 4 menjawab dalam format gaya OpenAI
+> (`result.choices[0].message.content`, bukan `result.response` seperti
+> Llama) dan thinking-nya dimatikan (`chat_template_kwargs:
+> { enable_thinking: false }`) supaya budget token tidak habis dimakan
+> thinking — proxy kini membaca kedua bentuk jawaban.
 
 ## Cara deploy
 
