@@ -8,7 +8,7 @@ KasirInAja tidak perlu diubah selain mengganti URL dasar
 
 | | Cloudflare Workers | Vercel (folder ini) |
 |---|---|---|
-| Kunci Gemini | Worker Secret `GEMINI_API_KEY` | Environment Variable `GEMINI_API_KEY` |
+| Kredensial AI | Worker Secret `GEMINI_API_KEY` | Environment Variable (`CLOUDFLARE_*` wajib, `GEMINI_API_KEY` fallback teks) |
 | Penghitung batas harian | KV `AI_LIMITS` (global) | Map in-memory per instance (lihat batasan) |
 | Runtime | Workers | Node.js 18+ (bukan Edge) |
 | File utama | `src/index.ts` | `api/index.js` |
@@ -23,15 +23,15 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
 `stock-forecast`, `bundle-suggestions`, `revenue-forecast`, `promo-text`,
 `price-suggestion`, `anomaly-alerts`, `product-photo-cleanup`.
 
-> 30 Nov 2026 — GAMBAR KEMBALI, via Cloudflare Workers AI (gratis):
-> `product-complete` menghasilkan foto produk lagi dan
-> `product-photo-cleanup` aktif lagi. Teks tetap Gemini; gambar pindah
-> dari Gemini ke Cloudflare karena model gambar Gemini tidak punya kuota
-> gratis (butuh billing ~Rp550/gambar). Cloudflare gratis 10.000
-> neuron/hari (~57–173 gambar/hari) dengan model FLUX.1 schnell
-> (text-to-image) + SD 1.5 img2img (rapikan foto). Butuh env
-> `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` (token izin Workers
-> AI Read + Edit). Total 13 endpoint.
+> 30 Nov 2026 — TEKS + GAMBAR via Cloudflare Workers AI (gratis):
+> `product-complete` menghasilkan foto produk dan `product-photo-cleanup`
+> aktif. **Teks pindah dari Gemini ke Cloudflare** (Llama 3.1 8B; baca foto
+> Llama 3.2 11B Vision) karena kuota gratis Gemini (~20 req/hari/model)
+> habis/overload — endpoint teks menjawab 502. Gemini tetap ada sebagai
+> fallback bila Cloudflare gagal. Cloudflare gratis 10.000 neuron/hari
+> dengan model FLUX.1 schnell (text-to-image) + FLUX-2 (rapikan foto).
+> Butuh env `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` (token izin
+> Workers AI Read + Edit). Total 13 endpoint.
 
 ## Cara deploy
 
@@ -42,17 +42,17 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
    **Import** repo itu → **Deploy**.
    - Framework Preset: **Other** (bukan Next.js).
    - Root Directory: biarkan `/` (folder ini adalah root repo).
-3. **Pasang kunci (WAJIB, sebelum AI bisa dipakai):**
+3. **Pasang kredensial (WAJIB, sebelum AI bisa dipakai):**
    Project → **Settings → Environment Variables** → tambah:
-   - Name: `GEMINI_API_KEY`
-   - Value: tempel kunci Gemini dari AI Studio (ikon salin — jangan
-     ketik manual). Satu kunci untuk Production + Preview + Development
-     (centang ketiganya).
    - Name: `CLOUDFLARE_ACCOUNT_ID` — Value: Account ID dari
      dash.cloudflare.com (sidebar kanan) atau halaman Workers AI → REST API.
    - Name: `CLOUDFLARE_API_TOKEN` — Value: API Token dengan izin
      Workers AI Read + Edit (buat di dash.cloudflare.com → My Profile →
      API Tokens → Create Token → pakai template Workers AI).
+   - Name: `GEMINI_API_KEY` — **opsional, hanya fallback teks** bila
+     Cloudflare gagal. Value: tempel kunci Gemini dari AI Studio (ikon
+     salin — jangan ketik manual). Satu kunci untuk Production + Preview
+     + Development (centang ketiganya).
    - **Save** → **Deployments → ⋯ → Redeploy** (Environment Variable
      baru hanya berlaku setelah deploy ulang).
 4. Catat URL hasil deploy, contoh:
@@ -69,13 +69,13 @@ Opsional (bila mau ubah batas tanpa ubah kode — default 50/50/1000):
 ## Cara tes
 
 ```bash
-# Tanpa kunci (sebelum pasang GEMINI_API_KEY) — harus 503:
+# Tanpa kredensial Cloudflare — harus 503:
 curl -s -X POST https://<domain-vercel>/sales-analysis \
   -H 'Content-Type: application/json' \
   -d '{"storeId":"test","period":"7d","transactions":[]}'
 # -> {"error":"not_configured","message":"Fitur AI belum diaktifkan — proxy AI masih disiapkan. Coba lagi nanti."}
 
-# Setelah kunci dipasang + redeploy — harus jawaban analisis JSON:
+# Setelah kredensial dipasang + redeploy — harus jawaban analisis JSON:
 curl -s -X POST https://<domain-vercel>/sales-analysis \
   -H 'Content-Type: application/json' \
   -d '{"storeId":"default","period":"7d","transactionCount":10,"revenue":500000,"topProducts":[]}'
@@ -85,11 +85,11 @@ curl -s https://<domain-vercel>/sales-analysis
 curl -s -X POST https://<domain-vercel>/tidak-ada -H 'Content-Type: application/json' -d '{}'
 ```
 
-Tes lokal (tanpa Gemini sungguhan, tanpa biaya):
+Tes lokal (tanpa Cloudflare/Gemini sungguhan, tanpa biaya):
 
 ```bash
 npm test
-# 9 tes: 405/204/404/503/400, analisis OK (mock), batas harian 429, validasi.
+# 11 tes: 405/204/404/503/400, analisis OK (mock Cloudflare), batas harian 429, validasi, fallback Gemini OK + gagal.
 ```
 
 ## Batasan yang jujur — baca sebelum memakai
@@ -117,7 +117,10 @@ npm test
    dijadwalkan berhenti; pengganti `gemini-3.1-flash-lite-image` —
    ganti satu baris `IMAGE_MODEL` di `api/index.js` bila sudah tidak
    tersedia (aplikasi tidak perlu rebuild).
-5. **Tanpa billing Google, kuota gratis yang berlaku.** Tanpa billing
-   di Google Cloud, pemakaian berhenti saat kuota gratis habis (tidak
-   ada tagihan). Batas proxy (50/50 per toko per hari) tetap ditegakkan
-   seperti di atas.
+5. **Kuota gratis Cloudflare yang berlaku.** Tanpa kartu, Workers AI
+   gratis 10.000 neuron/hari (reset 00:00 UTC) — teks Llama 8B dan
+   gambar FLUX sama-sama memakai jatah ini. Batas proxy (50/50 per toko
+   per hari) tetap ditegakkan seperti di atas. Fallback Gemini memakai
+   kuota gratis proyek yang kuncinya dipasang (~20 req/hari/model);
+   tanpa billing, pemakaian Gemini berhenti saat kuota habis (tidak ada
+   tagihan).
