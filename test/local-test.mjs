@@ -13,6 +13,15 @@
 //  8. POST /product-complete tanpa nama -> 400 bad_request
 //  9. Cloudflare gagal (500) -> fallback Gemini -> 200
 // 10. Cloudflare gagal (500) + tanpa kunci Gemini -> 502 ai_failed
+// 11. Cloudflare menjawab gaya OpenAI (Gemma 4: choices[0].message.content)
+//     -> 200 (proxy harus membaca bentuk ini, bukan hanya result.response)
+// 12. Groq visi: menu-import dengan GROQ_API_KEY -> 200 via Groq,
+//     Cloudflare TIDAK dipanggil
+// 13. Groq gagal (500) -> fallback Cloudflare -> 200
+// 14. Tanpa GROQ_API_KEY -> langsung Cloudflare (Groq tidak dipanggil)
+// 15. Groq jawaban kosong -> fallback Cloudflare -> 200
+// 16. receipt-expense via Groq -> 200 (Cloudflare tidak dipanggil)
+// 17. Groq timeout (AbortError) -> fallback Cloudflare -> 200
 
 'use strict';
 
@@ -92,6 +101,11 @@ function mockCloudflareText(answerObj) {
   };
 }
 
+// Foto PNG 1x1 piksel (data URL) — cukup untuk parseImageDataUrl;
+// isi gambar tidak dibaca model sungguhan karena fetch di-mock.
+const TINY_PNG =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
 // Mock fetch Gemini (hanya untuk tes fallback).
 function mockGeminiText(answerObj) {
   return async () => ({
@@ -113,6 +127,7 @@ async function main() {
   console.log('Tes lokal proxy AI Vercel (tanpa Cloudflare/Gemini sungguhan)');
   const originalFetch = global.fetch;
   const originalKey = process.env.GEMINI_API_KEY;
+  const originalGroqKey = process.env.GROQ_API_KEY;
   const originalAcct = process.env.CLOUDFLARE_ACCOUNT_ID;
   const originalToken = process.env.CLOUDFLARE_API_TOKEN;
   const originalLimit = process.env.DAILY_ANALYSIS_LIMIT;
@@ -298,9 +313,417 @@ async function main() {
     );
   }
 
+  // 11. Cloudflare menjawab gaya OpenAI (Gemma 4) -> 200
+  {
+    setCfCreds();
+    global.fetch = async (url) => {
+      if (String(url).includes('generativelanguage.googleapis.com')) {
+        throw new Error('Tes ini tidak boleh memanggil Gemini: ' + url);
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          success: true,
+          result: {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    summary: 'Gemma OK.',
+                    findings: [],
+                    suggestions: [],
+                    stockAlerts: [],
+                  }),
+                },
+              },
+            ],
+          },
+        }),
+      };
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({ url: '/sales-analysis', body: JSON.stringify({ storeId: 'toko-gemma-11', period: '7d' }) }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'CF gaya OpenAI (choices[0].message.content) -> 200 + summary',
+      res.statusCode === 200 && data && data.summary === 'Gemma OK.',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 12. Groq visi: menu-import dengan GROQ_API_KEY -> 200 via Groq,
+  //     Cloudflare TIDAK dipanggil.
+  {
+    setCfCreds();
+    process.env.GROQ_API_KEY = 'dummy-groq-key-untuk-tes';
+    let cfCalls = 0;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.groq.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    items: [
+                      {
+                        name: 'Mie Pangsit Penuh',
+                        price: 14000,
+                        category: 'Makanan',
+                        description: 'Mie ayam.',
+                        crop: null,
+                        photoIndex: 0,
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        cfCalls += 1;
+        throw new Error('Tes 12: Cloudflare tidak boleh dipanggil bila Groq sukses');
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-groq-12',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Groq menu-import -> 200 via Groq, Cloudflare tidak dipanggil',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items.length === 1 &&
+        data.items[0].name === 'Mie Pangsit Penuh' &&
+        data.items[0].price === 14000 &&
+        cfCalls === 0,
+      `(${res.statusCode} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 13. Groq gagal (500) -> fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    process.env.GROQ_API_KEY = 'dummy-groq-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.groq.com')) {
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                items: [
+                  {
+                    name: 'Mie Pangsit Penuh',
+                    price: 14000,
+                    category: 'Makanan',
+                    description: '',
+                    crop: null,
+                    photoIndex: 0,
+                  },
+                ],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-groq-13',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Groq gagal 500 -> fallback Cloudflare -> 200',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items.length === 1 &&
+        data.items[0].name === 'Mie Pangsit Penuh',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 14. Tanpa GROQ_API_KEY -> langsung Cloudflare (Groq tidak dipanggil).
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.groq.com')) {
+        throw new Error('Tes 14: Groq tidak boleh dipanggil tanpa key');
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                items: [
+                  {
+                    name: 'Mie Pangsit Penuh',
+                    price: 14000,
+                    category: 'Makanan',
+                    description: '',
+                    crop: null,
+                    photoIndex: 0,
+                  },
+                ],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-groq-14',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Tanpa GROQ_API_KEY -> Cloudflare langsung -> 200',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items[0].name === 'Mie Pangsit Penuh',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 15. Groq jawaban kosong -> fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    process.env.GROQ_API_KEY = 'dummy-groq-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.groq.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{ message: { role: 'assistant', content: '   ' } }],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                items: [
+                  {
+                    name: 'Mie Pangsit Penuh',
+                    price: 14000,
+                    category: 'Makanan',
+                    description: '',
+                    crop: null,
+                    photoIndex: 0,
+                  },
+                ],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-groq-15',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Groq jawaban kosong -> fallback Cloudflare -> 200',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items[0].name === 'Mie Pangsit Penuh',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 16. receipt-expense via Groq -> 200 (Cloudflare tidak dipanggil).
+  {
+    setCfCreds();
+    process.env.GROQ_API_KEY = 'dummy-groq-key-untuk-tes';
+    let cfCalls = 0;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.groq.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    entries: [
+                      {
+                        date: '2026-11-29',
+                        amount: 40000,
+                        category: 'Bahan',
+                        note: 'Belanja pasar',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        cfCalls += 1;
+        throw new Error('Tes 16: Cloudflare tidak boleh dipanggil bila Groq sukses');
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/receipt-expense',
+        body: JSON.stringify({ storeId: 'toko-groq-16', photos: [TINY_PNG] }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Groq receipt-expense -> 200 via Groq, Cloudflare tidak dipanggil',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.entries) &&
+        data.entries.length === 1 &&
+        data.entries[0].amount === 40000 &&
+        cfCalls === 0,
+      `(${res.statusCode} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 17. Groq timeout (AbortError) -> fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    process.env.GROQ_API_KEY = 'dummy-groq-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.groq.com')) {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                items: [
+                  {
+                    name: 'Mie Pangsit Penuh',
+                    price: 14000,
+                    category: 'Makanan',
+                    description: '',
+                    crop: null,
+                    photoIndex: 0,
+                  },
+                ],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-groq-17',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Groq timeout -> fallback Cloudflare -> 200',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items[0].name === 'Mie Pangsit Penuh',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
   global.fetch = originalFetch;
   if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
   else process.env.GEMINI_API_KEY = originalKey;
+  if (originalGroqKey === undefined) delete process.env.GROQ_API_KEY;
+  else process.env.GROQ_API_KEY = originalGroqKey;
   if (originalAcct === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID;
   else process.env.CLOUDFLARE_ACCOUNT_ID = originalAcct;
   if (originalToken === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
