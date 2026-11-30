@@ -30,6 +30,16 @@
 //     (SambaNova tidak dipanggil)
 // 22. Groq gagal (500) -> SambaNova sukses -> 200 (Cloudflare TIDAK dipanggil)
 // 23. SambaNova timeout (AbortError) -> fallback Cloudflare -> 200
+// 24. Diagnostik visi: SambaNova 401 -> Cloudflare timeout -> 504
+//     ai_timeout + field `detail` "groq: skipped (no key); sambanova:
+//     401; cloudflare: timeout 15s", message tetap ramah, tanpa key
+//     di respons.
+// 25. Diagnostik visi: SambaNova 401 -> Cloudflare 500 -> 502 ai_failed
+//     + field `detail` "groq: skipped (no key); sambanova: 401;
+//     cloudflare: 500".
+// 26. Diagnostik visi: Groq 401 -> SambaNova 400 -> Cloudflare 403 ->
+//     502 ai_failed + field `detail` "groq: 401; sambanova: 400;
+//     cloudflare: 403" (401/400 bukan terminal di jalur awal).
 
 'use strict';
 
@@ -1106,6 +1116,147 @@ async function main() {
         Array.isArray(data.items) &&
         data.items[0].name === 'Mie Pangsit Penuh',
       `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 24. Diagnostik visi: SambaNova 401 -> Cloudflare timeout -> 504
+  //     ai_timeout + field `detail` rantai, message tetap ramah,
+  //     tanpa nilai key di respons.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.sambanova.ai')) {
+        return { ok: false, status: 401, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-diag-24',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'SambaNova 401 -> CF timeout -> 504 ai_timeout + detail rantai',
+      res.statusCode === 504 &&
+        data &&
+        data.error === 'ai_timeout' &&
+        data.message === 'AI terlalu lama menjawab. Coba lagi sebentar lagi.' &&
+        data.detail ===
+          'groq: skipped (no key); sambanova: 401; cloudflare: timeout 15s',
+      `(${res.statusCode} ${res.body})`
+    );
+    check(
+      'Detail 504 tidak membocorkan nilai key',
+      !res.body.includes('dummy-sambanova-key-untuk-tes'),
+      `(${res.body})`
+    );
+  }
+
+  // 25. Diagnostik visi: SambaNova 401 -> Cloudflare 500 -> 502
+  //     ai_failed + field `detail` rantai.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.sambanova.ai')) {
+        return { ok: false, status: 401, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({ success: false, errors: [{ message: 'CF down' }] }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-diag-25',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'SambaNova 401 -> CF 500 -> 502 ai_failed + detail rantai',
+      res.statusCode === 502 &&
+        data &&
+        data.error === 'ai_failed' &&
+        data.message === 'AI gagal menjawab. Coba lagi sebentar lagi.' &&
+        data.detail ===
+          'groq: skipped (no key); sambanova: 401; cloudflare: 500',
+      `(${res.statusCode} ${res.body})`
+    );
+  }
+
+  // 26. Diagnostik visi: Groq 401 -> SambaNova 400 -> Cloudflare 403
+  //     -> 502 ai_failed + detail tiga jalur (401/400 bukan terminal).
+  {
+    setCfCreds();
+    process.env.GROQ_API_KEY = 'dummy-groq-key-untuk-tes';
+    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.groq.com')) {
+        return { ok: false, status: 401, json: async () => ({}) };
+      }
+      if (u.includes('api.sambanova.ai')) {
+        return { ok: false, status: 400, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: false,
+          status: 403,
+          json: async () => ({ success: false, errors: [{ message: 'CF forbidden' }] }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-diag-26',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Groq 401 -> SambaNova 400 -> CF 403 -> 502 ai_failed + detail 3 jalur',
+      res.statusCode === 502 &&
+        data &&
+        data.error === 'ai_failed' &&
+        data.message === 'AI gagal menjawab. Coba lagi sebentar lagi.' &&
+        data.detail === 'groq: 401; sambanova: 400; cloudflare: 403',
+      `(${res.statusCode} ${res.body})`
     );
   }
 
