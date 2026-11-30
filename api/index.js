@@ -29,6 +29,9 @@
 //  - Sama untuk kunci Groq: HANYA dari `process.env.GROQ_API_KEY`.
 //    Groq dipakai untuk VISI (menu-import + receipt-expense) bila key
 //    dipasang; tanpa key, visi tetap lewat Cloudflare Gemma 4.
+//  - Sama untuk kunci SambaNova: HANYA dari
+//    `process.env.SAMBANOVA_API_KEY`. SambaNova dipakai untuk VISI
+//    bila key dipasang (setelah Groq, sebelum Cloudflare).
 //  - Nama model AI HANYA ada di file ini — aplikasi tidak tahu model
 //    apa yang dipakai, supaya ganti model tidak butuh rebuild aplikasi.
 //  - Foto / data toko TIDAK DISIMPAN: diteruskan ke model AI
@@ -72,9 +75,14 @@
 //  - teks biasa: `@cf/google/gemma-4-26b-a4b-it` (Gemma 4, MoE 26B/~4B aktif)
 //  - baca foto (impor menu + baca struk): Groq
 //    `meta-llama/llama-4-scout-17b-16e-instruct` DULUAN bila GROQ_API_KEY
-//    ada (gratis, tercepat — 30 Nov 2026 ~15:51, perintah Purna: pakai
-//    yang terbaik dari daftar free API yang dia share); fallback
-//    Cloudflare Gemma 4 bila Groq gagal / key belum ada. Alasan pindah:
+//    ada, lalu SambaNova `gemma-4-31B-it` bila SAMBANOVA_API_KEY ada
+//    (gratis — 30 Nov 2026 ~15:51, perintah Purna: pakai yang terbaik
+//    dari daftar free API yang dia share); fallback Cloudflare Gemma 4
+//    bila keduanya gagal / key belum ada. CATATAN 30 Nov 2026 ~15:57:
+//    pendaftaran Groq untuk akun ini DITOLAK Groq (signup_blocked,
+//    Ref 6588d2115fd58dfe1ff07e2f80559d70) — TIDAK ADA key Groq, jadi
+//    jalur aktif saat ini adalah SambaNova (key sudah dipasang di
+//    Vercel). Alasan pindah:
 //    Gemma 4 terlalu lambat untuk ekstraksi menu yang panjang —
 //    /menu-import timeout 504 di batas Vercel 60 dtk, sudah dites foto
 //    asli maupun diperkecil (bukan ukuran foto). Impor pesanan online
@@ -138,6 +146,17 @@ const GROQ_API_BASE_URL =
 const GROQ_VISION_MODEL =
   process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
 
+// Visi via SambaNova (GRATIS, free tier 20 req/hari/model) — API
+// OpenAI-compatible. Model bisa diganti lewat env SAMBANOVA_VISION_MODEL
+// tanpa ubah kode. Model `gemma-4-31B-it` terverifikasi ADA di daftar
+// live https://api.sambanova.ai/v1/models (dicek 30 Nov 2026, tanpa key;
+// konteks 131K, multimodal teks+foto). Llama 4 Scout TIDAK ada lagi di
+// daftar live SambaNova (dihapus 9 Jun 2026) — jangan pakai di sini.
+const SAMBANOVA_API_BASE_URL =
+  process.env.SAMBANOVA_API_BASE_URL || 'https://api.sambanova.ai/v1';
+const SAMBANOVA_VISION_MODEL =
+  process.env.SAMBANOVA_VISION_MODEL || 'gemma-4-31B-it';
+
 const GEMINI_API_BASE_URL_DEFAULT =
   'https://generativelanguage.googleapis.com';
 
@@ -163,6 +182,7 @@ function getEnv() {
     CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID || '',
     CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN || '',
     GROQ_API_KEY: process.env.GROQ_API_KEY || '',
+    SAMBANOVA_API_KEY: process.env.SAMBANOVA_API_KEY || '',
     DAILY_IMAGE_LIMIT: process.env.DAILY_IMAGE_LIMIT,
     DAILY_ANALYSIS_LIMIT: process.env.DAILY_ANALYSIS_LIMIT,
     GLOBAL_DAILY_IMAGE_LIMIT: process.env.GLOBAL_DAILY_IMAGE_LIMIT,
@@ -867,22 +887,120 @@ async function callGroqVision(env, opts) {
   return contentOut;
 }
 
-/** Anggaran waktu visi: Groq 25 dtk + Cloudflare 30 dtk = maks 55 dtk,
- *  di bawah batas 60 dtk Vercel, supaya kegagalan menghasilkan JSON 504
- *  yang sopan (ai_timeout), bukan FUNCTION_INVOCATION_TIMEOUT dari
- *  platform. */
-const GROQ_VISION_TIMEOUT_MS = 25_000;
-const CF_VISION_FALLBACK_TIMEOUT_MS = 30_000;
+// --- Panggilan visi ke SambaNova (GRATIS, free tier 20 req/hari/model) --
+// Sejak 30 Nov 2026 ~16:00 (perintah Purna — pakai yang terbaik dari
+// daftar free API yang dia share; Groq DITOLAK pendaftarannya, jadi
+// SambaNova jadi jalur aktif): impor menu + baca struk lewat SambaNova
+// bila SAMBANOVA_API_KEY dipasang (setelah Groq, sebelum Cloudflare).
+// Model `gemma-4-31B-it` (Gemma 4 31B, multimodal teks+foto, konteks
+// 131K) — terverifikasi di daftar live /v1/models 30 Nov 2026. Free
+// tier: 20 RPM, 20 req/hari, 200K token/hari per model, tanpa kartu
+// (key berlaku 3 bulan). Model ini berstatus PREVIEW di SambaNova —
+// bisa berubah/dihapus seperti model preview lain. API
+// OpenAI-compatible: POST {base}/chat/completions, jawaban di
+// choices[0].message.content. Bila SambaNova gagal (non-200 — termasuk
+// 429 saat limit harian habis dan 413 bila foto terlalu besar — /
+// jawaban kosong / timeout) ATAU key belum dipasang, jatuh ke
+// Cloudflare Gemma 4 seperti sebelumnya.
 
-/** Visi: Groq dulu (cepat, gratis) bila key ada; gagal apa pun →
- *  Cloudflare Gemma 4 (jalur lama). Tanpa key, langsung Cloudflare. */
+class SambaNovaTimeoutError extends Error {}
+class SambaNovaApiError extends Error {}
+
+/** Satu panggilan visi ke SambaNova. Mengembalikan string jawaban mentah. */
+async function callSambaNovaVision(env, opts) {
+  const apiKey = env.SAMBANOVA_API_KEY;
+  if (!apiKey || apiKey.trim().length === 0) {
+    throw new SambaNovaApiError('not_configured');
+  }
+  const content = [{ type: 'text', text: opts.prompt }];
+  for (const photo of opts.photos ?? []) {
+    content.push({
+      type: 'image_url',
+      image_url: { url: `data:${photo.mimeType};base64,${photo.data}` },
+    });
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+  let res;
+  try {
+    res = await fetch(`${SAMBANOVA_API_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey.trim()}`,
+      },
+      body: JSON.stringify({
+        model: SAMBANOVA_VISION_MODEL,
+        messages: [{ role: 'user', content }],
+        temperature: opts.temperature ?? 0.2,
+        max_tokens: 4096,
+      }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new SambaNovaTimeoutError('SambaNova terlalu lama menjawab.');
+    }
+    throw new SambaNovaApiError('SambaNova tidak dapat dihubungi.');
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) {
+    throw new SambaNovaApiError(`SambaNova menjawab HTTP ${res.status}.`);
+  }
+  let payload;
+  try {
+    payload = await res.json();
+  } catch {
+    throw new SambaNovaApiError('Jawaban SambaNova tidak berbentuk JSON.');
+  }
+  const contentOut =
+    isRecord(payload) &&
+    Array.isArray(payload.choices) &&
+    payload.choices.length > 0 &&
+    isRecord(payload.choices[0]) &&
+    isRecord(payload.choices[0].message) &&
+    typeof payload.choices[0].message.content === 'string'
+      ? payload.choices[0].message.content
+      : null;
+  if (!contentOut || contentOut.trim().length === 0) {
+    throw new SambaNovaApiError('SambaNova tidak memberi jawaban teks.');
+  }
+  return contentOut;
+}
+
+/** Anggaran waktu visi: Groq 15 dtk + SambaNova 20 dtk + Cloudflare
+ *  15 dtk = maks 50 dtk, di bawah batas 60 dtk Vercel, supaya kegagalan
+ *  menghasilkan JSON 504 yang sopan (ai_timeout), bukan
+ *  FUNCTION_INVOCATION_TIMEOUT dari platform. SambaNova dapat jatah
+ *  terbesar karena dialah jalur aktif saat ini (Groq tanpa key). */
+const GROQ_VISION_TIMEOUT_MS = 15_000;
+const SAMBANOVA_VISION_TIMEOUT_MS = 20_000;
+const CF_VISION_FALLBACK_TIMEOUT_MS = 15_000;
+
+/** Visi: Groq dulu (bila key ada) → SambaNova (bila key ada) →
+ *  Cloudflare Gemma 4 (jalur lama). Gagal apa pun di satu jalur
+ *  (termasuk 429 limit harian dan 413 foto terlalu besar) → coba jalur
+ *  berikutnya, bukan error ke aplikasi. Tanpa key sama sekali,
+ *  langsung Cloudflare. */
 async function callVisionModel(env, opts) {
-  const key = env.GROQ_API_KEY;
-  if (key && key.trim().length > 0) {
+  const groqKey = env.GROQ_API_KEY;
+  if (groqKey && groqKey.trim().length > 0) {
     try {
       return await callGroqVision(env, {
         ...opts,
         timeoutMs: GROQ_VISION_TIMEOUT_MS,
+      });
+    } catch {
+      // Abaikan — coba SambaNova di bawah.
+    }
+  }
+  const sambaKey = env.SAMBANOVA_API_KEY;
+  if (sambaKey && sambaKey.trim().length > 0) {
+    try {
+      return await callSambaNovaVision(env, {
+        ...opts,
+        timeoutMs: SAMBANOVA_VISION_TIMEOUT_MS,
       });
     } catch {
       // Abaikan — jatuh ke Cloudflare di bawah.
@@ -1689,8 +1807,8 @@ async function handler(req, res) {
       env,
       // Teks: Cloudflare Workers AI dulu, fallback Gemini (callTextModel).
       text: (opts) => callTextModel(env, opts),
-      // Visi (menu-import + receipt-expense): Groq dulu, fallback
-      // Cloudflare Gemma 4 (callVisionModel).
+      // Visi (menu-import + receipt-expense): Groq dulu, lalu SambaNova,
+      // fallback Cloudflare Gemma 4 (callVisionModel).
       vision: (opts) => callVisionModel(env, opts),
       cloudflare: (opts) => callCloudflareImage(env, opts),
     };
@@ -1716,6 +1834,11 @@ async function handler(req, res) {
       }
       if (err instanceof GroqTimeoutError) return ERR_TIMEOUT(res);
       if (err instanceof GroqApiError) {
+        if (err.message === 'not_configured') return ERR_NOT_CONFIGURED(res);
+        return ERR_AI_FAILED(res, err.message);
+      }
+      if (err instanceof SambaNovaTimeoutError) return ERR_TIMEOUT(res);
+      if (err instanceof SambaNovaApiError) {
         if (err.message === 'not_configured') return ERR_NOT_CONFIGURED(res);
         return ERR_AI_FAILED(res, err.message);
       }
