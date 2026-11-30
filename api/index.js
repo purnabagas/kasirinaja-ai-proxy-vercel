@@ -59,21 +59,27 @@
 'use strict';
 
 // --- Model AI (hanya di sini; aplikasi tidak tahu) -------------------------
-// CATATAN PENTING (dicek 30 Nov 2026): Google MENUTUP model 2.5 untuk
-// pengguna/proyek BARU — `gemini-2.5-flash` dan `gemini-2.5-flash-image`
-// mengembalikan HTTP 404 "no longer available to new users" (diumumkan
-// 18 Sep 2026). Pengganti yang bekerja dengan kunci baru: teks memakai
-// `gemini-3.5-flash-lite` (ringan, cepat, murah), gambar memakai
-// `gemini-3.1-flash-lite-image` (pengganti resmi 2.5-flash-image,
-// ~$0,0336/gambar 1K). CATATAN: `gemini-3.6-flash` dicoba 30 Nov 00:17
-// dan SELALU timeout (504, >25 dtk) — model terbaru terlalu sibuk.
-// `gemini-3.5-flash-lite` menjawab 1× lalu 429 (kuota gratis model itu
-// habis/0 untuk kunci baru) — dicoba 30 Nov 00:21–00:27. Kini memakai
-// `gemini-3.5-flash` (model penuh, kuota terpisah). Bila model berubah
-// lagi, ganti lewat env GEMINI_TEXT_MODEL / GEMINI_IMAGE_MODEL (tanpa
-// ubah kode) atau SATU baris di bawah ini.
+// TEKS memakai Gemini (`gemini-3.5-flash`, via GEMINI_API_KEY — kuota
+// gratis proyek Cahaya, terbukti jalan 30 Nov 2026).
+// GAMBAR memakai Cloudflare Workers AI (GRATIS, 10.000 neuron/hari):
+//  - text-to-image: `@cf/black-forest-labs/flux-1-schnell` (FLUX.1 schnell)
+//  - image-to-image: `@cf/runwayml/stable-diffusion-v1-5-img2img` (SD 1.5)
+//  Alasan pindah (30 Nov 2026): model gambar Gemini TIDAK PUNYA kuota
+//  gratis sama sekali — butuh billing (~Rp550/gambar). Cloudflare
+//  gratis ~57–173 gambar/hari (tergantung ukuran/langkah), tanpa kartu.
+//  Butuh env CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN (token dengan
+//  izin Workers AI Read + Edit). Bila model berubah lagi, ganti lewat
+//  env di bawah (tanpa ubah kode) atau SATU baris di sini.
 const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.5-flash';
+// IMAGE_MODEL (Gemini) TIDAK LAGI DIPAKAI untuk gambar — dipertahankan
+// sebagai cadangan bila suatu saat kembali ke Gemini.
 const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image';
+const CF_TEXT2IMG_MODEL =
+  process.env.CLOUDFLARE_TEXT2IMG_MODEL ||
+  '@cf/black-forest-labs/flux-1-schnell';
+const CF_IMG2IMG_MODEL =
+  process.env.CLOUDFLARE_IMG2IMG_MODEL ||
+  '@cf/runwayml/stable-diffusion-v1-5-img2img';
 
 const GEMINI_API_BASE_URL_DEFAULT =
   'https://generativelanguage.googleapis.com';
@@ -97,6 +103,8 @@ const ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
 function getEnv() {
   return {
     GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
+    CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID || '',
+    CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN || '',
     DAILY_IMAGE_LIMIT: process.env.DAILY_IMAGE_LIMIT,
     DAILY_ANALYSIS_LIMIT: process.env.DAILY_ANALYSIS_LIMIT,
     GLOBAL_DAILY_IMAGE_LIMIT: process.env.GLOBAL_DAILY_IMAGE_LIMIT,
@@ -428,8 +436,102 @@ function geminiImagePart(parts) {
   return null;
 }
 
+// --- Panggilan ke Cloudflare Workers AI (gambar, GRATIS) -------------------
+// Dipakai HANYA untuk gambar (product-complete + product-photo-cleanup).
+// Teks tetap lewat Gemini. Workers AI dipanggil lewat REST API publik
+// (bukan binding Worker), jadi proxy Vercel ini hanya perlu Account ID +
+// API Token sebagai env. Respons: JSON {success, result:{image:"<base64
+// JPEG>"}}. Batas gratis: 10.000 neuron/hari (reset 00:00 UTC) —
+// FLUX schnell ~57–173 gambar/hari. Token butuh izin Workers AI Read +
+// Workers AI Edit (buat di dash.cloudflare.com → My Profile → API Tokens).
+
+class CloudflareTimeoutError extends Error {}
+class CloudflareApiError extends Error {}
+
+/** Gambar via Cloudflare Workers AI.
+ *  opts.mode: 'text2img' (FLUX, dari prompt) atau 'img2img' (SD 1.5,
+ *  ubah foto yang ada). opts.photo = {mimeType, data(base64)} untuk img2img.
+ *  Mengembalikan {mimeType:'image/jpeg', data:'<base64>'} atau throw. */
+async function callCloudflareImage(env, opts) {
+  const accountId = env.CLOUDFLARE_ACCOUNT_ID;
+  const token = env.CLOUDFLARE_API_TOKEN;
+  if (
+    !accountId ||
+    accountId.trim().length === 0 ||
+    !token ||
+    token.trim().length === 0
+  ) {
+    throw new CloudflareApiError('not_configured');
+  }
+  const isImg2img = opts.mode === 'img2img';
+  const model = isImg2img ? CF_IMG2IMG_MODEL : CF_TEXT2IMG_MODEL;
+  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId.trim()}/ai/run/${model}`;
+  const body = isImg2img
+    ? {
+        prompt: opts.prompt,
+        negative_prompt:
+          'teks, tulisan, logo, watermark, orang, tangan, buram, gelap',
+        image_b64: opts.photo.data,
+        // 0.55 = produk tetap mirip aslinya, latar boleh berubah.
+        strength: 0.55,
+        guidance: 7.5,
+        num_steps: 20,
+      }
+    : { prompt: opts.prompt, steps: 4 };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token.trim()}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new CloudflareTimeoutError('Cloudflare terlalu lama menjawab.');
+    }
+    throw new CloudflareApiError('Cloudflare tidak dapat dihubungi.');
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) {
+    throw new CloudflareApiError(`Cloudflare menjawab HTTP ${res.status}.`);
+  }
+  let payload;
+  try {
+    payload = await res.json();
+  } catch {
+    throw new CloudflareApiError('Jawaban Cloudflare tidak berbentuk JSON.');
+  }
+  if (!isRecord(payload) || payload.success === false) {
+    const firstErr =
+      Array.isArray(payload?.errors) && payload.errors.length > 0
+        ? payload.errors[0]
+        : null;
+    const msg =
+      isRecord(firstErr) && typeof firstErr.message === 'string'
+        ? firstErr.message
+        : 'Cloudflare menolak pembuatan gambar.';
+    throw new CloudflareApiError(msg);
+  }
+  const image = payload.result && payload.result.image;
+  if (typeof image !== 'string' || image.length === 0) {
+    throw new CloudflareApiError('Cloudflare tidak memberi gambar.');
+  }
+  return { mimeType: 'image/jpeg', data: image };
+}
+
 // --- Handler endpoint --------------------------------------------------------
 
+// Lengkapi produk (TEKS SAJA — tanpa gambar).
+// Fitur gambar produk DIHAPUS 30 Nov 2026: model gambar tidak punya kuota
+// gratis (butuh billing), jadi endpoint ini hanya mengembalikan kategori,
+// perkiraan harga, dan deskripsi.
 async function handleProductComplete(body, ctx) {
   const name = asNonEmptyString(body.name);
   if (!name) throw new Error('bad_request:name');
@@ -438,7 +540,10 @@ async function handleProductComplete(body, ctx) {
   const categoryList =
     categories.length > 0 ? categories.join(', ') : 'Makanan, Minuman, Toping';
 
-  // Dua panggilan paralel: teks (kategori/harga/deskripsi) + gambar.
+  // Dua panggilan paralel: teks (Gemini — kategori/harga/deskripsi) +
+  // gambar (Cloudflare Workers AI FLUX — gratis). Teks boleh gagal
+  // (pakai nilai default), tapi gambar WAJIB ada: aplikasi menolak
+  // respons bila imageDataUrl bukan data URL yang valid.
   const textPromise =
     mode === 'complete'
       ? ctx
@@ -473,22 +578,24 @@ async function handleProductComplete(body, ctx) {
       : Promise.resolve(null);
 
   const imagePromise = ctx
-    .gemini({
-      kind: 'image',
-      timeoutMs: 80_000,
+    .cloudflare({
+      mode: 'text2img',
+      timeoutMs: 50_000,
       prompt:
         `Foto produk makanan/minuman untuk katalog kasir warung: "${name}". ` +
         'Foto studio makanan yang menggugah selera, latar putih polos bersih, ' +
         'pencahayaan terang, satu porsi di piring/mangkuk sederhana, ' +
         'tanpa teks, tanpa tulisan, tanpa logo, tanpa orang.',
     })
-    .then((parts) => geminiImagePart(parts));
+    .catch(() => null);
 
   const [textResult, imageResult] = await Promise.all([
     textPromise,
     imagePromise,
   ]);
-  if (!imageResult) throw new GeminiApiError('Gemini tidak memberi gambar.');
+  if (!imageResult) {
+    throw new CloudflareApiError('Cloudflare tidak memberi gambar.');
+  }
   return {
     category: textResult?.category ?? categories[0] ?? 'Makanan',
     priceEstimate: textResult?.priceEstimate ?? 1000,
@@ -1029,23 +1136,27 @@ async function handleAnomalyAlerts(body, ctx) {
   return { alerts };
 }
 
+// Rapikan foto produk: latar jadi putih polos, pencahayaan diperbaiki,
+// produk tetap mirip aslinya. Gambar via Cloudflare Workers AI img2img
+// (SD 1.5, gratis) — Gemini tidak dipakai karena model gambarnya butuh
+// billing. Strength 0.55: produk dipertahankan, latar boleh berubah.
 async function handleProductPhotoCleanup(body, ctx) {
   const photo = parseImageDataUrl(body.photo);
   if (!photo) throw new Error('bad_request:photo');
   const productName = asNonEmptyString(body.productName) ?? 'produk';
-  const parts = await ctx.gemini({
-    kind: 'image',
-    timeoutMs: 80_000,
-    photos: [photo],
+  const imageResult = await ctx.cloudflare({
+    mode: 'img2img',
+    timeoutMs: 50_000,
+    photo,
     prompt:
-      `Rapikan foto produk "${productName}" untuk katalog kasir warung: ` +
-      'hapus latar belakang, ganti dengan latar putih polos bersih, ' +
-      'perbaiki pencahayaan supaya terang dan jernih, pertahankan bentuk, ' +
-      'warna, dan porsi produk persis seperti aslinya. ' +
+      `Foto produk "${productName}" untuk katalog kasir warung: ` +
+      'latar belakang putih polos bersih, pencahayaan terang dan jernih, ' +
+      'produk tetap sama persis bentuk, warna, dan porsinya seperti foto asli. ' +
       'Tanpa teks, tanpa tulisan, tanpa logo, tanpa orang, tanpa tambahan hiasan.',
   });
-  const imageResult = geminiImagePart(parts);
-  if (!imageResult) throw new GeminiApiError('Gemini tidak memberi gambar.');
+  if (!imageResult) {
+    throw new CloudflareApiError('Cloudflare tidak memberi gambar.');
+  }
   return {
     imageDataUrl: `data:${imageResult.mimeType};base64,${imageResult.data}`,
   };
@@ -1055,6 +1166,7 @@ async function handleProductPhotoCleanup(body, ctx) {
 
 const ROUTES = {
   // 3 endpoint lama (v1.23/v1.24 — kontrak di ai.ts, JANGAN ubah path).
+  // product-complete: teks Gemini + gambar Cloudflare Workers AI (gratis).
   'product-complete': {
     bucket: 'image',
     timeoutMs: 80_000,
@@ -1224,6 +1336,7 @@ async function handler(req, res) {
     const ctx = {
       env,
       gemini: (opts) => callGemini(env, opts),
+      cloudflare: (opts) => callCloudflareImage(env, opts),
     };
     try {
       const result = await route.handler(body, ctx);
@@ -1237,6 +1350,11 @@ async function handler(req, res) {
       }
       if (err instanceof GeminiTimeoutError) return ERR_TIMEOUT(res);
       if (err instanceof GeminiApiError) {
+        if (err.message === 'not_configured') return ERR_NOT_CONFIGURED(res);
+        return ERR_AI_FAILED(res, err.message);
+      }
+      if (err instanceof CloudflareTimeoutError) return ERR_TIMEOUT(res);
+      if (err instanceof CloudflareApiError) {
         if (err.message === 'not_configured') return ERR_NOT_CONFIGURED(res);
         return ERR_AI_FAILED(res, err.message);
       }
