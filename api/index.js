@@ -29,9 +29,12 @@
 //  - Sama untuk kunci Groq: HANYA dari `process.env.GROQ_API_KEY`.
 //    Groq dipakai untuk VISI (menu-import + receipt-expense) bila key
 //    dipasang; tanpa key, visi tetap lewat Cloudflare Gemma 4.
-//  - Sama untuk kunci SambaNova: HANYA dari
-//    `process.env.SAMBANOVA_API_KEY`. SambaNova dipakai untuk VISI
+//  - Sama untuk kunci NVIDIA NIM: HANYA dari
+//    `process.env.NVIDIA_API_KEY`. NVIDIA dipakai untuk VISI
 //    bila key dipasang (setelah Groq, sebelum Cloudflare).
+//    (SambaNova DIHAPUS dari rantai 30 Nov 2026 ~23:00 —
+//    DIPASTIKAN berbayar: API menjawab 402 Payment Required,
+//    akun pay-as-you-go tanpa kredit; kode SambaNova dihapus.)
 //  - Nama model AI HANYA ada di file ini — aplikasi tidak tahu model
 //    apa yang dipakai, supaya ganti model tidak butuh rebuild aplikasi.
 //  - Foto / data toko TIDAK DISIMPAN: diteruskan ke model AI
@@ -75,14 +78,19 @@
 //  - teks biasa: `@cf/google/gemma-4-26b-a4b-it` (Gemma 4, MoE 26B/~4B aktif)
 //  - baca foto (impor menu + baca struk): Groq
 //    `meta-llama/llama-4-scout-17b-16e-instruct` DULUAN bila GROQ_API_KEY
-//    ada, lalu SambaNova `gemma-4-31B-it` bila SAMBANOVA_API_KEY ada
-//    (gratis — 30 Nov 2026 ~15:51, perintah Purna: pakai yang terbaik
-//    dari daftar free API yang dia share); fallback Cloudflare Gemma 4
-//    bila keduanya gagal / key belum ada. CATATAN 30 Nov 2026 ~15:57:
+//    ada, lalu NVIDIA NIM (`meta/llama-4-scout-17b-16e-instruct`, model
+//    cadangan `nvidia/nemotron-3.5-super-vl-120b-a12b`) bila
+//    NVIDIA_API_KEY ada (gratis prototyping — 30 Nov 2026 ~23:00,
+//    perintah Purna: pakai yang terbaik dari daftar free API yang dia
+//    share); fallback Cloudflare Gemma 4 bila keduanya gagal / key
+//    belum ada. CATATAN 30 Nov 2026 ~15:57:
 //    pendaftaran Groq untuk akun ini DITOLAK Groq (signup_blocked,
 //    Ref 6588d2115fd58dfe1ff07e2f80559d70) — TIDAK ADA key Groq, jadi
-//    jalur aktif saat ini adalah SambaNova (key sudah dipasang di
-//    Vercel). Alasan pindah:
+//    jalur aktif saat ini adalah NVIDIA NIM (key "KasirInAja" dibuat
+//    30 Nov 2026, berlaku sampai 30 Nov 2027, sudah dipasang di
+//    Vercel). CATATAN 30 Nov 2026 ~18:50: SambaNova DIPASTIKAN
+//    berbayar (402 Payment Required, pay-as-you-go, kredit 0) —
+//    DIHAPUS dari rantai. Alasan pindah:
 //    Gemma 4 terlalu lambat untuk ekstraksi menu yang panjang —
 //    /menu-import timeout 504 di batas Vercel 60 dtk, sudah dites foto
 //    asli maupun diperkecil (bukan ukuran foto). Impor pesanan online
@@ -146,16 +154,30 @@ const GROQ_API_BASE_URL =
 const GROQ_VISION_MODEL =
   process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
 
-// Visi via SambaNova (GRATIS, free tier 20 req/hari/model) — API
-// OpenAI-compatible. Model bisa diganti lewat env SAMBANOVA_VISION_MODEL
-// tanpa ubah kode. Model `gemma-4-31B-it` terverifikasi ADA di daftar
-// live https://api.sambanova.ai/v1/models (dicek 30 Nov 2026, tanpa key;
-// konteks 131K, multimodal teks+foto). Llama 4 Scout TIDAK ada lagi di
-// daftar live SambaNova (dihapus 9 Jun 2026) — jangan pakai di sini.
-const SAMBANOVA_API_BASE_URL =
-  process.env.SAMBANOVA_API_BASE_URL || 'https://api.sambanova.ai/v1';
-const SAMBANOVA_VISION_MODEL =
-  process.env.SAMBANOVA_VISION_MODEL || 'gemma-4-31B-it';
+// Visi via NVIDIA NIM (GRATIS, prototyping — maks ~40 req/menit,
+// tanpa tagihan per token; trial saja, bukan produksi) — API
+// OpenAI-compatible. Model bisa diganti lewat env
+// NVIDIA_VISION_MODEL / NVIDIA_VISION_MODEL_FALLBACK tanpa ubah kode.
+// Model utama `meta/llama-4-scout-17b-16e-instruct` (Llama 4 Scout
+// 17B, multimodal, konteks 128K) — ID terverifikasi di docs NVIDIA
+// (docs.nvidia.com/nim/vision-language-models, contoh API VLM, +
+// forum developer: endpoint https://integrate.api.nvidia.com/v1
+// /chat/completions). Model ini TIDAK ADA di daftar pensiun NVIDIA
+// per 25 Nov 2026 (membaca build.nvidia.com) — tapi NVIDIA sering
+// mempensiunkan model (Maverick `meta/llama-4-maverick-17b-128e-
+// instruct` pensiun 27 Jul 2026; jawaban pensiun = HTTP 410).
+// Karena itu ada model cadangan `nvidia/nemotron-3.5-super-vl-
+// 120b-a12b` (Nemotron 3.5 Super VL, VLM andalan NVIDIA saat ini,
+// Free Endpoint terverifikasi 28 Nov 2026, konteks 262K, input
+// teks + gambar + video) yang otomatis dicoba bila model utama
+// menjawab 400/404/410.
+const NVIDIA_API_BASE_URL =
+  process.env.NVIDIA_API_BASE_URL || 'https://integrate.api.nvidia.com/v1';
+const NVIDIA_VISION_MODEL =
+  process.env.NVIDIA_VISION_MODEL || 'meta/llama-4-scout-17b-16e-instruct';
+const NVIDIA_VISION_MODEL_FALLBACK =
+  process.env.NVIDIA_VISION_MODEL_FALLBACK ||
+  'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
 const GEMINI_API_BASE_URL_DEFAULT =
   'https://generativelanguage.googleapis.com';
@@ -182,7 +204,7 @@ function getEnv() {
     CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID || '',
     CLOUDFLARE_API_TOKEN: process.env.CLOUDFLARE_API_TOKEN || '',
     GROQ_API_KEY: process.env.GROQ_API_KEY || '',
-    SAMBANOVA_API_KEY: process.env.SAMBANOVA_API_KEY || '',
+    NVIDIA_API_KEY: process.env.NVIDIA_API_KEY || '',
     DAILY_IMAGE_LIMIT: process.env.DAILY_IMAGE_LIMIT,
     DAILY_ANALYSIS_LIMIT: process.env.DAILY_ANALYSIS_LIMIT,
     GLOBAL_DAILY_IMAGE_LIMIT: process.env.GLOBAL_DAILY_IMAGE_LIMIT,
@@ -888,31 +910,36 @@ async function callGroqVision(env, opts) {
   return contentOut;
 }
 
-// --- Panggilan visi ke SambaNova (GRATIS, free tier 20 req/hari/model) --
-// Sejak 30 Nov 2026 ~16:00 (perintah Purna — pakai yang terbaik dari
-// daftar free API yang dia share; Groq DITOLAK pendaftarannya, jadi
-// SambaNova jadi jalur aktif): impor menu + baca struk lewat SambaNova
-// bila SAMBANOVA_API_KEY dipasang (setelah Groq, sebelum Cloudflare).
-// Model `gemma-4-31B-it` (Gemma 4 31B, multimodal teks+foto, konteks
-// 131K) — terverifikasi di daftar live /v1/models 30 Nov 2026. Free
-// tier: 20 RPM, 20 req/hari, 200K token/hari per model, tanpa kartu
-// (key berlaku 3 bulan). Model ini berstatus PREVIEW di SambaNova —
-// bisa berubah/dihapus seperti model preview lain. API
-// OpenAI-compatible: POST {base}/chat/completions, jawaban di
-// choices[0].message.content. Bila SambaNova gagal (non-200 — termasuk
-// 429 saat limit harian habis dan 413 bila foto terlalu besar — /
-// jawaban kosong / timeout) ATAU key belum dipasang, jatuh ke
-// Cloudflare Gemma 4 seperti sebelumnya.
+// --- Panggilan visi ke NVIDIA NIM (GRATIS, prototyping) -------------------
+// Sejak 30 Nov 2026 ~23:00 (perintah Purna — pakai yang terbaik dari
+// daftar free API yang dia share; Groq DITOLAK pendaftarannya dan
+// SambaNova DIPASTIKAN berbayar, jadi NVIDIA jadi jalur aktif): impor
+// menu + baca struk lewat NVIDIA NIM bila NVIDIA_API_KEY dipasang
+// (setelah Groq, sebelum Cloudflare). Key "KasirInAja" dibuat
+// 30 Nov 2026, berlaku sampai 30 Nov 2027, dipasang di Vercel
+// (Production + Preview). API OpenAI-compatible:
+// POST {base}/chat/completions, jawaban di choices[0].message.content.
+// Model utama Llama 4 Scout; bila model itu menjawab 400/404/410
+// (model tidak tersedia / pensiun di katalog NVIDIA), otomatis coba
+// sekali model cadangan Nemotron 3.5 Super VL dengan sisa jatah
+// waktu. Bila NVIDIA gagal (non-200 lain / jawaban kosong / timeout)
+// ATAU key belum dipasang, jatuh ke Cloudflare Gemma 4 seperti
+// sebelumnya.
 
-class SambaNovaTimeoutError extends Error {}
-class SambaNovaApiError extends Error {}
-
-/** Satu panggilan visi ke SambaNova. Mengembalikan string jawaban mentah. */
-async function callSambaNovaVision(env, opts) {
-  const apiKey = env.SAMBANOVA_API_KEY;
-  if (!apiKey || apiKey.trim().length === 0) {
-    throw new SambaNovaApiError('not_configured');
+class NvidiaTimeoutError extends Error {}
+class NvidiaApiError extends Error {
+  constructor(message, status = null) {
+    super(message);
+    this.name = 'NvidiaApiError';
+    // Status HTTP jawaban NVIDIA (null bila bukan error HTTP) — dipakai
+    // callNvidiaVision untuk memutuskan coba model cadangan atau tidak.
+    this.status = status;
   }
+}
+
+/** Satu panggilan visi ke NVIDIA NIM dengan SATU model. Mengembalikan
+ *  string jawaban mentah. */
+async function callNvidiaVisionOnce(env, opts, model, timeoutMs) {
   const content = [{ type: 'text', text: opts.prompt }];
   for (const photo of opts.photos ?? []) {
     content.push({
@@ -921,17 +948,17 @@ async function callSambaNovaVision(env, opts) {
     });
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res;
   try {
-    res = await fetch(`${SAMBANOVA_API_BASE_URL}/chat/completions`, {
+    res = await fetch(`${NVIDIA_API_BASE_URL}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey.trim()}`,
+        Authorization: `Bearer ${env.NVIDIA_API_KEY.trim()}`,
       },
       body: JSON.stringify({
-        model: SAMBANOVA_VISION_MODEL,
+        model,
         messages: [{ role: 'user', content }],
         temperature: opts.temperature ?? 0.2,
         max_tokens: 4096,
@@ -940,20 +967,20 @@ async function callSambaNovaVision(env, opts) {
     });
   } catch (err) {
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new SambaNovaTimeoutError('SambaNova terlalu lama menjawab.');
+      throw new NvidiaTimeoutError('NVIDIA terlalu lama menjawab.');
     }
-    throw new SambaNovaApiError('SambaNova tidak dapat dihubungi.');
+    throw new NvidiaApiError('NVIDIA tidak dapat dihubungi.');
   } finally {
     clearTimeout(timer);
   }
   if (!res.ok) {
-    throw new SambaNovaApiError(`SambaNova menjawab HTTP ${res.status}.`);
+    throw new NvidiaApiError(`NVIDIA menjawab HTTP ${res.status}.`, res.status);
   }
   let payload;
   try {
     payload = await res.json();
   } catch {
-    throw new SambaNovaApiError('Jawaban SambaNova tidak berbentuk JSON.');
+    throw new NvidiaApiError('Jawaban NVIDIA tidak berbentuk JSON.');
   }
   const contentOut =
     isRecord(payload) &&
@@ -965,19 +992,68 @@ async function callSambaNovaVision(env, opts) {
       ? payload.choices[0].message.content
       : null;
   if (!contentOut || contentOut.trim().length === 0) {
-    throw new SambaNovaApiError('SambaNova tidak memberi jawaban teks.');
+    throw new NvidiaApiError('NVIDIA tidak memberi jawaban teks.');
   }
   return contentOut;
 }
 
-/** Anggaran waktu visi: Groq 15 dtk + SambaNova 20 dtk + Cloudflare
- *  15 dtk = maks 50 dtk, di bawah batas 60 dtk Vercel, supaya kegagalan
+/** Satu panggilan visi ke NVIDIA NIM. Mencoba model utama dulu; bila
+ *  model itu menjawab 400/404/410 (model tidak tersedia / pensiun),
+ *  coba sekali model cadangan dengan sisa jatah waktu. Kegagalan lain
+ *  (429 limit, 500, timeout, jawaban kosong) langsung dilempar ke
+ *  rantai — bukan coba model cadangan, karena limit/error itu berlaku
+ *  di tingkat akun, bukan model. */
+async function callNvidiaVision(env, opts) {
+  const apiKey = env.NVIDIA_API_KEY;
+  if (!apiKey || apiKey.trim().length === 0) {
+    throw new NvidiaApiError('not_configured');
+  }
+  const models = [NVIDIA_VISION_MODEL, NVIDIA_VISION_MODEL_FALLBACK].filter(
+    (m, i, arr) => m && arr.indexOf(m) === i
+  );
+  const startedAt = Date.now();
+  let lastErr = null;
+  for (let i = 0; i < models.length; i++) {
+    const elapsedMs = Date.now() - startedAt;
+    const remainingMs = opts.timeoutMs - elapsedMs;
+    // Model cadangan hanya dicoba bila masih ada jatah waktu yang layak.
+    if (i > 0 && remainingMs < 10_000) break;
+    try {
+      return await callNvidiaVisionOnce(
+        env,
+        opts,
+        models[i],
+        i === 0 ? opts.timeoutMs : remainingMs
+      );
+    } catch (err) {
+      lastErr = err;
+      const status = err instanceof NvidiaApiError ? err.status : null;
+      const isLast = i === models.length - 1;
+      if (
+        !isLast &&
+        (status === 400 || status === 404 || status === 410)
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr ?? new NvidiaApiError('NVIDIA tidak memberi jawaban.');
+}
+
+/** Anggaran waktu visi: Groq 10 dtk + NVIDIA 30 dtk + Cloudflare
+ *  10 dtk = maks 50 dtk, di bawah batas 60 dtk Vercel, supaya kegagalan
  *  menghasilkan JSON 504 yang sopan (ai_timeout), bukan
- *  FUNCTION_INVOCATION_TIMEOUT dari platform. SambaNova dapat jatah
- *  terbesar karena dialah jalur aktif saat ini (Groq tanpa key). */
-const GROQ_VISION_TIMEOUT_MS = 15_000;
-const SAMBANOVA_VISION_TIMEOUT_MS = 20_000;
-const CF_VISION_FALLBACK_TIMEOUT_MS = 15_000;
+ *  FUNCTION_INVOCATION_TIMEOUT dari platform. NVIDIA dapat jatah
+ *  terbesar karena dialah jalur aktif saat ini (Groq tanpa key, dan
+ *  jawaban menu yang panjang butuh waktu) — di dalam jatah itu, bila
+ *  model utama menjawab 400/404/410, model cadangan dicoba dengan
+ *  sisa jatah yang sama. Cloudflare hanya 10 dtk karena untuk
+ *  impor menu ia praktis tidak pernah selesai (selalu timeout);
+ *  untuk baca struk yang pendek 10 dtk sudah cukup. */
+const GROQ_VISION_TIMEOUT_MS = 10_000;
+const NVIDIA_VISION_TIMEOUT_MS = 30_000;
+const CF_VISION_FALLBACK_TIMEOUT_MS = 10_000;
 
 /** Error rantai visi: semua provider gagal. Membawa ringkasan
  *  percobaan tiap provider di `detail` (aman untuk dikirim ke klien)
@@ -1002,7 +1078,7 @@ class VisionChainError extends Error {
 function describeVisionError(err, budgetMs) {
   if (
     err instanceof GroqTimeoutError ||
-    err instanceof SambaNovaTimeoutError ||
+    err instanceof NvidiaTimeoutError ||
     err instanceof CloudflareTimeoutError
   ) {
     return `timeout ${Math.round(budgetMs / 1000)}s`;
@@ -1018,7 +1094,7 @@ function describeVisionError(err, budgetMs) {
   return clean.length > 0 ? clean : 'error';
 }
 
-/** Visi: Groq dulu (bila key ada) → SambaNova (bila key ada) →
+/** Visi: Groq dulu (bila key ada) → NVIDIA NIM (bila key ada) →
  *  Cloudflare Gemma 4 (jalur lama). Gagal apa pun di satu jalur
  *  (termasuk 401/400/429 limit harian dan 413 foto terlalu besar)
  *  BUKAN terminal → coba jalur berikutnya, bukan error ke aplikasi.
@@ -1026,8 +1102,8 @@ function describeVisionError(err, budgetMs) {
  *  dicatat (nama provider + hasil pendek); bila semua jalur gagal,
  *  catatan itu dilempar sebagai VisionChainError supaya respons
  *  error ke aplikasi membawa field `detail` yang bisa didiagnosis
- *  (contoh: "groq: skipped (no key); sambanova: 401; cloudflare:
- *  timeout 15s"). */
+ *  (contoh: "groq: skipped (no key); nvidia: 401; cloudflare:
+ *  timeout 10s"). */
 async function callVisionModel(env, opts) {
   const attempts = [];
   const groqKey = env.GROQ_API_KEY;
@@ -1045,20 +1121,20 @@ async function callVisionModel(env, opts) {
   } else {
     attempts.push('groq: skipped (no key)');
   }
-  const sambaKey = env.SAMBANOVA_API_KEY;
-  if (sambaKey && sambaKey.trim().length > 0) {
+  const nvidiaKey = env.NVIDIA_API_KEY;
+  if (nvidiaKey && nvidiaKey.trim().length > 0) {
     try {
-      return await callSambaNovaVision(env, {
+      return await callNvidiaVision(env, {
         ...opts,
-        timeoutMs: SAMBANOVA_VISION_TIMEOUT_MS,
+        timeoutMs: NVIDIA_VISION_TIMEOUT_MS,
       });
     } catch (err) {
       attempts.push(
-        `sambanova: ${describeVisionError(err, SAMBANOVA_VISION_TIMEOUT_MS)}`
+        `nvidia: ${describeVisionError(err, NVIDIA_VISION_TIMEOUT_MS)}`
       );
     }
   } else {
-    attempts.push('sambanova: skipped (no key)');
+    attempts.push('nvidia: skipped (no key)');
   }
   try {
     return await callCloudflareText(env, {
@@ -1871,7 +1947,7 @@ async function handler(req, res) {
       env,
       // Teks: Cloudflare Workers AI dulu, fallback Gemini (callTextModel).
       text: (opts) => callTextModel(env, opts),
-      // Visi (menu-import + receipt-expense): Groq dulu, lalu SambaNova,
+      // Visi (menu-import + receipt-expense): Groq dulu, lalu NVIDIA NIM,
       // fallback Cloudflare Gemma 4 (callVisionModel).
       vision: (opts) => callVisionModel(env, opts),
       cloudflare: (opts) => callCloudflareImage(env, opts),
@@ -1910,8 +1986,8 @@ async function handler(req, res) {
         if (err.message === 'not_configured') return ERR_NOT_CONFIGURED(res);
         return ERR_AI_FAILED(res, err.message);
       }
-      if (err instanceof SambaNovaTimeoutError) return ERR_TIMEOUT(res);
-      if (err instanceof SambaNovaApiError) {
+      if (err instanceof NvidiaTimeoutError) return ERR_TIMEOUT(res);
+      if (err instanceof NvidiaApiError) {
         if (err.message === 'not_configured') return ERR_NOT_CONFIGURED(res);
         return ERR_AI_FAILED(res, err.message);
       }
