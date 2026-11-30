@@ -66,11 +66,18 @@
 
 // --- Model AI (hanya di sini; aplikasi tidak tahu) -------------------------
 // TEKS memakai Cloudflare Workers AI (GRATIS, 10.000 neuron/hari):
-//  - teks biasa: `@cf/meta/llama-3.1-8b-instruct` (Llama 3.1 8B)
+//  - teks biasa: `@cf/zai-org/glm-4.7-flash` (GLM-4.7-Flash, multibahasa)
 //  - baca foto (impor menu/struk/pesanan): `@cf/meta/llama-3.2-11b-vision-instruct`
 //  Alasan pindah (30 Nov 2026): kuota gratis Gemini (~20 req/hari/model)
 //  habis/overload (429/503) — endpoint teks menjawab 502. Cloudflare
 //  gratis 10.000 neuron/hari, tanpa kartu.
+//  PERBAIKAN 30 Nov 2026 ~13:20: model teks pertama
+//  `@cf/meta/llama-3.1-8b-instruct` ternyata SUDAH didepresiasi
+//  Cloudflare 30 Mei 2026 (tidak ada lagi di katalog) — panggilan
+//  mengembalikan sukses TANPA teks ("Cloudflare tidak memberi jawaban
+//  teks"). Diganti ke `@cf/zai-org/glm-4.7-flash` — pengganti resmi yang
+//  direkomendasikan Cloudflare, aktif, multibahasa (100+ bahasa,
+//  termasuk Indonesia), konteks 131K token.
 //  FALLBACK: bila Cloudflare gagal (bukan timeout) dan GEMINI_API_KEY
 //  ada, teks dicoba sekali lagi lewat Gemini (`gemini-3.5-flash`).
 //  Butuh env CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN (token dengan
@@ -82,7 +89,7 @@
 const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.5-flash';
 const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image';
 const CF_TEXT_MODEL =
-  process.env.CLOUDFLARE_TEXT_MODEL || '@cf/meta/llama-3.1-8b-instruct';
+  process.env.CLOUDFLARE_TEXT_MODEL || '@cf/zai-org/glm-4.7-flash';
 const CF_VISION_MODEL =
   process.env.CLOUDFLARE_VISION_MODEL ||
   '@cf/meta/llama-3.2-11b-vision-instruct';
@@ -683,7 +690,9 @@ async function callCloudflareText(env, opts) {
         ? result.response
         : null;
   if (!response || response.trim().length === 0) {
-    throw new CloudflareApiError('Cloudflare tidak memberi jawaban teks.');
+    throw new CloudflareApiError(
+      `Cloudflare tidak memberi jawaban teks (model ${model}).`,
+    );
   }
   return response;
 }
