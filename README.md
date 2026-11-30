@@ -74,6 +74,27 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
 > 3 bulan (habis ~akhir Feb 2027) — perpanjang dari console SambaNova
 > sebelum habis.
 
+## Diagnostik kegagalan visi
+
+Bila `/menu-import` atau `/receipt-expense` gagal, respons error membawa
+field `detail` berisi ringkasan percobaan tiap provider, contoh:
+
+```json
+{"error": "ai_timeout", "message": "AI terlalu lama menjawab. Coba lagi sebentar lagi.", "detail": "groq: skipped (no key); sambanova: 401; cloudflare: timeout 15s"}
+```
+
+Cara baca (format `nama: hasil` per provider, urutan Groq → SambaNova → Cloudflare):
+
+- `skipped (no key)` — key provider itu belum dipasang di Vercel.
+- `401` — key ditolak provider (cek / perbarui key di Vercel); `400` — permintaan ditolak.
+- `429` — limit harian provider habis (SambaNova: 20 req/hari).
+- `413` — foto terlalu besar untuk provider itu.
+- `timeout Ns` — provider kehabisan jatah waktunya (Groq 15 dtk, SambaNova 20 dtk, Cloudflare 15 dtk).
+- `unreachable` / `bad json` / `empty` — provider tidak memberi jawaban yang bisa dipakai.
+- `504 ai_timeout` = semua jalur habis waktu; `502 ai_failed` = jalur terakhir gagal bukan karena waktu.
+- Gagal di satu provider (termasuk 401/400/429/413) BUKAN terminal — proxy selalu mencoba jalur berikutnya.
+- `detail` TIDAK PERNAH berisi nilai key atau isi respons provider.
+
 ## Cara deploy
 
 1. **Buat repo GitHub baru** (mis. `kasir-in-aja-ai-proxy-vercel`) dan
@@ -147,7 +168,7 @@ Tes lokal (tanpa Cloudflare/Gemini sungguhan, tanpa biaya):
 
 ```bash
 npm test
-# 23 skenario (24 pemeriksaan): 405/204/404/503/400, analisis OK (mock Cloudflare), batas harian 429, validasi, fallback Gemini OK + gagal, jawaban gaya OpenAI, + 6 skenario visi Groq (sukses, fallback saat 500/kosong/timeout, tanpa key, receipt-expense), + 6 skenario visi SambaNova (sukses, fallback saat 500/429/timeout, tanpa key, rantai Groq gagal → SambaNova sukses).
+# 26 skenario (28 pemeriksaan): 405/204/404/503/400, analisis OK (mock Cloudflare), batas harian 429, validasi, fallback Gemini OK + gagal, jawaban gaya OpenAI, + 6 skenario visi Groq (sukses, fallback saat 500/kosong/timeout, tanpa key, receipt-expense), + 6 skenario visi SambaNova (sukses, fallback saat 500/429/timeout, tanpa key, rantai Groq gagal → SambaNova sukses), + 3 skenario diagnostik visi (SambaNova 401 → Cloudflare timeout = 504 + detail; SambaNova 401 → Cloudflare 500 = 502 + detail; Groq 401 → SambaNova 400 → Cloudflare 403 = 502 + detail 3 jalur).
 ```
 
 ## Batasan yang jujur — baca sebelum memakai
