@@ -22,24 +22,34 @@
 // 15. Groq jawaban kosong -> fallback Cloudflare -> 200
 // 16. receipt-expense via Groq -> 200 (Cloudflare tidak dipanggil)
 // 17. Groq timeout (AbortError) -> fallback Cloudflare -> 200
-// 18. SambaNova visi: menu-import dengan SAMBANOVA_API_KEY (tanpa
-//     GROQ_API_KEY) -> 200 via SambaNova, Groq + Cloudflare TIDAK dipanggil
-// 19. SambaNova gagal (500) -> fallback Cloudflare -> 200
-// 20. SambaNova 429 (limit harian habis) -> fallback Cloudflare -> 200
-// 21. Tanpa SAMBANOVA_API_KEY + tanpa GROQ_API_KEY -> langsung Cloudflare
-//     (SambaNova tidak dipanggil)
-// 22. Groq gagal (500) -> SambaNova sukses -> 200 (Cloudflare TIDAK dipanggil)
-// 23. SambaNova timeout (AbortError) -> fallback Cloudflare -> 200
-// 24. Diagnostik visi: SambaNova 401 -> Cloudflare timeout -> 504
-//     ai_timeout + field `detail` "groq: skipped (no key); sambanova:
-//     401; cloudflare: timeout 15s", message tetap ramah, tanpa key
+// 18. NVIDIA visi: menu-import dengan NVIDIA_API_KEY (tanpa
+//     GROQ_API_KEY) -> 200 via NVIDIA (Llama 4 Scout), Groq +
+//     Cloudflare TIDAK dipanggil
+// 19. NVIDIA gagal (500) -> fallback Cloudflare -> 200
+// 20. NVIDIA 429 (limit menit habis) -> fallback Cloudflare -> 200
+// 21. Tanpa NVIDIA_API_KEY + tanpa GROQ_API_KEY -> langsung Cloudflare
+//     (NVIDIA tidak dipanggil)
+// 22. Groq gagal (500) -> NVIDIA sukses -> 200 (Cloudflare TIDAK dipanggil)
+// 23. NVIDIA timeout (AbortError) -> fallback Cloudflare -> 200
+// 24. Diagnostik visi: NVIDIA 401 -> Cloudflare timeout -> 504
+//     ai_timeout + field `detail` "groq: skipped (no key); nvidia:
+//     401; cloudflare: timeout 10s", message tetap ramah, tanpa key
 //     di respons.
-// 25. Diagnostik visi: SambaNova 401 -> Cloudflare 500 -> 502 ai_failed
-//     + field `detail` "groq: skipped (no key); sambanova: 401;
+// 25. Diagnostik visi: NVIDIA 401 -> Cloudflare 500 -> 502 ai_failed
+//     + field `detail` "groq: skipped (no key); nvidia: 401;
 //     cloudflare: 500".
-// 26. Diagnostik visi: Groq 401 -> SambaNova 400 -> Cloudflare 403 ->
-//     502 ai_failed + field `detail` "groq: 401; sambanova: 400;
+// 26. Diagnostik visi: Groq 401 -> NVIDIA 400 -> Cloudflare 403 ->
+//     502 ai_failed + field `detail` "groq: 401; nvidia: 400;
 //     cloudflare: 403" (401/400 bukan terminal di jalur awal).
+// 27. NVIDIA model cadangan: Scout 404 (model pensiun) -> Nemotron
+//     3.5 Super VL sukses -> 200 via NVIDIA, Cloudflare TIDAK dipanggil
+// 28. NVIDIA 402 (pelajaran SambaNova: 402 bukan terminal) ->
+//     fallback Cloudflare -> 200
+// 29. Diagnostik visi: tanpa key Groq + tanpa key NVIDIA ->
+//     Cloudflare 500 -> 502 ai_failed + field `detail` "groq: skipped
+//     (no key); nvidia: skipped (no key); cloudflare: 500"
+// 30. NVIDIA jawaban kosong -> fallback Cloudflare -> 200
+// 31. NVIDIA receipt-expense -> 200 via NVIDIA, Cloudflare tidak dipanggil
 
 'use strict';
 
@@ -124,6 +134,16 @@ function mockCloudflareText(answerObj) {
 const TINY_PNG =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
+// Ambil field `model` dari body JSON panggilan fetch (untuk tes yang
+// membedakan model NVIDIA utama vs cadangan). '' bila tidak ada.
+function requestModel(init) {
+  try {
+    return JSON.parse(init.body).model || '';
+  } catch {
+    return '';
+  }
+}
+
 // Mock fetch Gemini (hanya untuk tes fallback).
 function mockGeminiText(answerObj) {
   return async () => ({
@@ -146,7 +166,7 @@ async function main() {
   const originalFetch = global.fetch;
   const originalKey = process.env.GEMINI_API_KEY;
   const originalGroqKey = process.env.GROQ_API_KEY;
-  const originalSambaKey = process.env.SAMBANOVA_API_KEY;
+  const originalNvidiaKey = process.env.NVIDIA_API_KEY;
   const originalAcct = process.env.CLOUDFLARE_ACCOUNT_ID;
   const originalToken = process.env.CLOUDFLARE_API_TOKEN;
   const originalLimit = process.env.DAILY_ANALYSIS_LIMIT;
@@ -738,17 +758,19 @@ async function main() {
     );
   }
 
-  // 18. SambaNova visi: menu-import dengan SAMBANOVA_API_KEY (tanpa
-  //     GROQ_API_KEY) -> 200 via SambaNova, Groq + Cloudflare TIDAK
-  //     dipanggil.
+  // 18. NVIDIA visi: menu-import dengan NVIDIA_API_KEY (tanpa
+  //     GROQ_API_KEY) -> 200 via NVIDIA (Llama 4 Scout), Groq +
+  //     Cloudflare TIDAK dipanggil.
   {
     setCfCreds();
     delete process.env.GROQ_API_KEY;
-    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
     let cfCalls = 0;
-    global.fetch = async (url) => {
+    let nvidiaModel = '';
+    global.fetch = async (url, init) => {
       const u = String(url);
-      if (u.includes('api.sambanova.ai')) {
+      if (u.includes('integrate.api.nvidia.com')) {
+        nvidiaModel = requestModel(init);
         return {
           ok: true,
           status: 200,
@@ -780,7 +802,7 @@ async function main() {
       }
       if (u.includes('api.cloudflare.com')) {
         cfCalls += 1;
-        throw new Error('Tes 18: Cloudflare tidak boleh dipanggil bila SambaNova sukses');
+        throw new Error('Tes 18: Cloudflare tidak boleh dipanggil bila NVIDIA sukses');
       }
       throw new Error('URL tak dikenal di mock: ' + u);
     };
@@ -789,7 +811,7 @@ async function main() {
       mockReq({
         url: '/menu-import',
         body: JSON.stringify({
-          storeId: 'toko-samba-18',
+          storeId: 'toko-nvidia-18',
           photos: [TINY_PNG],
           categories: ['Makanan'],
         }),
@@ -798,26 +820,27 @@ async function main() {
     );
     const data = parseBody(res);
     check(
-      'SambaNova menu-import -> 200 via SambaNova, Groq + Cloudflare tidak dipanggil',
+      'NVIDIA menu-import -> 200 via NVIDIA (Scout), Groq + Cloudflare tidak dipanggil',
       res.statusCode === 200 &&
         data &&
         Array.isArray(data.items) &&
         data.items.length === 1 &&
         data.items[0].name === 'Mie Pangsit Penuh' &&
         data.items[0].price === 14000 &&
+        nvidiaModel === 'meta/llama-4-scout-17b-16e-instruct' &&
         cfCalls === 0,
-      `(${res.statusCode} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
+      `(${res.statusCode} model=${nvidiaModel} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
     );
   }
 
-  // 19. SambaNova gagal (500) -> fallback Cloudflare -> 200.
+  // 19. NVIDIA gagal (500) -> fallback Cloudflare -> 200.
   {
     setCfCreds();
     delete process.env.GROQ_API_KEY;
-    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
     global.fetch = async (url) => {
       const u = String(url);
-      if (u.includes('api.sambanova.ai')) {
+      if (u.includes('integrate.api.nvidia.com')) {
         return { ok: false, status: 500, json: async () => ({}) };
       }
       if (u.includes('api.cloudflare.com')) {
@@ -850,7 +873,7 @@ async function main() {
       mockReq({
         url: '/menu-import',
         body: JSON.stringify({
-          storeId: 'toko-samba-19',
+          storeId: 'toko-nvidia-19',
           photos: [TINY_PNG],
           categories: ['Makanan'],
         }),
@@ -859,7 +882,7 @@ async function main() {
     );
     const data = parseBody(res);
     check(
-      'SambaNova gagal 500 -> fallback Cloudflare -> 200',
+      'NVIDIA gagal 500 -> fallback Cloudflare -> 200',
       res.statusCode === 200 &&
         data &&
         Array.isArray(data.items) &&
@@ -868,15 +891,15 @@ async function main() {
     );
   }
 
-  // 20. SambaNova 429 (limit harian 20 req habis) -> fallback
+  // 20. NVIDIA 429 (limit menit 40 RPM habis) -> fallback
   //     Cloudflare -> 200 (bukan error ke aplikasi).
   {
     setCfCreds();
     delete process.env.GROQ_API_KEY;
-    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
     global.fetch = async (url) => {
       const u = String(url);
-      if (u.includes('api.sambanova.ai')) {
+      if (u.includes('integrate.api.nvidia.com')) {
         return { ok: false, status: 429, json: async () => ({}) };
       }
       if (u.includes('api.cloudflare.com')) {
@@ -909,7 +932,7 @@ async function main() {
       mockReq({
         url: '/menu-import',
         body: JSON.stringify({
-          storeId: 'toko-samba-20',
+          storeId: 'toko-nvidia-20',
           photos: [TINY_PNG],
           categories: ['Makanan'],
         }),
@@ -918,7 +941,7 @@ async function main() {
     );
     const data = parseBody(res);
     check(
-      'SambaNova 429 -> fallback Cloudflare -> 200',
+      'NVIDIA 429 -> fallback Cloudflare -> 200',
       res.statusCode === 200 &&
         data &&
         Array.isArray(data.items) &&
@@ -927,16 +950,16 @@ async function main() {
     );
   }
 
-  // 21. Tanpa SAMBANOVA_API_KEY + tanpa GROQ_API_KEY -> langsung
-  //     Cloudflare (SambaNova tidak dipanggil).
+  // 21. Tanpa NVIDIA_API_KEY + tanpa GROQ_API_KEY -> langsung
+  //     Cloudflare (NVIDIA tidak dipanggil).
   {
     setCfCreds();
     delete process.env.GROQ_API_KEY;
-    delete process.env.SAMBANOVA_API_KEY;
+    delete process.env.NVIDIA_API_KEY;
     global.fetch = async (url) => {
       const u = String(url);
-      if (u.includes('api.sambanova.ai')) {
-        throw new Error('Tes 21: SambaNova tidak boleh dipanggil tanpa key');
+      if (u.includes('integrate.api.nvidia.com')) {
+        throw new Error('Tes 21: NVIDIA tidak boleh dipanggil tanpa key');
       }
       if (u.includes('api.groq.com')) {
         throw new Error('Tes 21: Groq tidak boleh dipanggil tanpa key');
@@ -971,7 +994,7 @@ async function main() {
       mockReq({
         url: '/menu-import',
         body: JSON.stringify({
-          storeId: 'toko-samba-21',
+          storeId: 'toko-nvidia-21',
           photos: [TINY_PNG],
           categories: ['Makanan'],
         }),
@@ -980,7 +1003,7 @@ async function main() {
     );
     const data = parseBody(res);
     check(
-      'Tanpa key Groq + SambaNova -> Cloudflare langsung -> 200',
+      'Tanpa key Groq + NVIDIA -> Cloudflare langsung -> 200',
       res.statusCode === 200 &&
         data &&
         Array.isArray(data.items) &&
@@ -989,19 +1012,19 @@ async function main() {
     );
   }
 
-  // 22. Groq gagal (500) -> SambaNova sukses -> 200 (Cloudflare TIDAK
+  // 22. Groq gagal (500) -> NVIDIA sukses -> 200 (Cloudflare TIDAK
   //     dipanggil) — urutan rantai tiga jalur.
   {
     setCfCreds();
     process.env.GROQ_API_KEY = 'dummy-groq-key-untuk-tes';
-    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
     let cfCalls = 0;
     global.fetch = async (url) => {
       const u = String(url);
       if (u.includes('api.groq.com')) {
         return { ok: false, status: 500, json: async () => ({}) };
       }
-      if (u.includes('api.sambanova.ai')) {
+      if (u.includes('integrate.api.nvidia.com')) {
         return {
           ok: true,
           status: 200,
@@ -1030,7 +1053,7 @@ async function main() {
       }
       if (u.includes('api.cloudflare.com')) {
         cfCalls += 1;
-        throw new Error('Tes 22: Cloudflare tidak boleh dipanggil bila SambaNova sukses');
+        throw new Error('Tes 22: Cloudflare tidak boleh dipanggil bila NVIDIA sukses');
       }
       throw new Error('URL tak dikenal di mock: ' + u);
     };
@@ -1039,7 +1062,7 @@ async function main() {
       mockReq({
         url: '/menu-import',
         body: JSON.stringify({
-          storeId: 'toko-samba-22',
+          storeId: 'toko-nvidia-22',
           photos: [TINY_PNG],
           categories: ['Makanan'],
         }),
@@ -1048,7 +1071,7 @@ async function main() {
     );
     const data = parseBody(res);
     check(
-      'Groq gagal 500 -> SambaNova sukses -> 200, Cloudflare tidak dipanggil',
+      'Groq gagal 500 -> NVIDIA sukses -> 200, Cloudflare tidak dipanggil',
       res.statusCode === 200 &&
         data &&
         Array.isArray(data.items) &&
@@ -1059,14 +1082,14 @@ async function main() {
     );
   }
 
-  // 23. SambaNova timeout (AbortError) -> fallback Cloudflare -> 200.
+  // 23. NVIDIA timeout (AbortError) -> fallback Cloudflare -> 200.
   {
     setCfCreds();
     delete process.env.GROQ_API_KEY;
-    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
     global.fetch = async (url) => {
       const u = String(url);
-      if (u.includes('api.sambanova.ai')) {
+      if (u.includes('integrate.api.nvidia.com')) {
         const err = new Error('The operation was aborted.');
         err.name = 'AbortError';
         throw err;
@@ -1101,7 +1124,7 @@ async function main() {
       mockReq({
         url: '/menu-import',
         body: JSON.stringify({
-          storeId: 'toko-samba-23',
+          storeId: 'toko-nvidia-23',
           photos: [TINY_PNG],
           categories: ['Makanan'],
         }),
@@ -1110,7 +1133,7 @@ async function main() {
     );
     const data = parseBody(res);
     check(
-      'SambaNova timeout -> fallback Cloudflare -> 200',
+      'NVIDIA timeout -> fallback Cloudflare -> 200',
       res.statusCode === 200 &&
         data &&
         Array.isArray(data.items) &&
@@ -1119,16 +1142,16 @@ async function main() {
     );
   }
 
-  // 24. Diagnostik visi: SambaNova 401 -> Cloudflare timeout -> 504
+  // 24. Diagnostik visi: NVIDIA 401 -> Cloudflare timeout -> 504
   //     ai_timeout + field `detail` rantai, message tetap ramah,
   //     tanpa nilai key di respons.
   {
     setCfCreds();
     delete process.env.GROQ_API_KEY;
-    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
     global.fetch = async (url) => {
       const u = String(url);
-      if (u.includes('api.sambanova.ai')) {
+      if (u.includes('integrate.api.nvidia.com')) {
         return { ok: false, status: 401, json: async () => ({}) };
       }
       if (u.includes('api.cloudflare.com')) {
@@ -1152,31 +1175,31 @@ async function main() {
     );
     const data = parseBody(res);
     check(
-      'SambaNova 401 -> CF timeout -> 504 ai_timeout + detail rantai',
+      'NVIDIA 401 -> CF timeout -> 504 ai_timeout + detail rantai',
       res.statusCode === 504 &&
         data &&
         data.error === 'ai_timeout' &&
         data.message === 'AI terlalu lama menjawab. Coba lagi sebentar lagi.' &&
         data.detail ===
-          'groq: skipped (no key); sambanova: 401; cloudflare: timeout 15s',
+          'groq: skipped (no key); nvidia: 401; cloudflare: timeout 10s',
       `(${res.statusCode} ${res.body})`
     );
     check(
       'Detail 504 tidak membocorkan nilai key',
-      !res.body.includes('dummy-sambanova-key-untuk-tes'),
+      !res.body.includes('dummy-nvidia-key-untuk-tes'),
       `(${res.body})`
     );
   }
 
-  // 25. Diagnostik visi: SambaNova 401 -> Cloudflare 500 -> 502
+  // 25. Diagnostik visi: NVIDIA 401 -> Cloudflare 500 -> 502
   //     ai_failed + field `detail` rantai.
   {
     setCfCreds();
     delete process.env.GROQ_API_KEY;
-    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
     global.fetch = async (url) => {
       const u = String(url);
-      if (u.includes('api.sambanova.ai')) {
+      if (u.includes('integrate.api.nvidia.com')) {
         return { ok: false, status: 401, json: async () => ({}) };
       }
       if (u.includes('api.cloudflare.com')) {
@@ -1202,29 +1225,29 @@ async function main() {
     );
     const data = parseBody(res);
     check(
-      'SambaNova 401 -> CF 500 -> 502 ai_failed + detail rantai',
+      'NVIDIA 401 -> CF 500 -> 502 ai_failed + detail rantai',
       res.statusCode === 502 &&
         data &&
         data.error === 'ai_failed' &&
         data.message === 'AI gagal menjawab. Coba lagi sebentar lagi.' &&
         data.detail ===
-          'groq: skipped (no key); sambanova: 401; cloudflare: 500',
+          'groq: skipped (no key); nvidia: 401; cloudflare: 500',
       `(${res.statusCode} ${res.body})`
     );
   }
 
-  // 26. Diagnostik visi: Groq 401 -> SambaNova 400 -> Cloudflare 403
+  // 26. Diagnostik visi: Groq 401 -> NVIDIA 400 -> Cloudflare 403
   //     -> 502 ai_failed + detail tiga jalur (401/400 bukan terminal).
   {
     setCfCreds();
     process.env.GROQ_API_KEY = 'dummy-groq-key-untuk-tes';
-    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
     global.fetch = async (url) => {
       const u = String(url);
       if (u.includes('api.groq.com')) {
         return { ok: false, status: 401, json: async () => ({}) };
       }
-      if (u.includes('api.sambanova.ai')) {
+      if (u.includes('integrate.api.nvidia.com')) {
         return { ok: false, status: 400, json: async () => ({}) };
       }
       if (u.includes('api.cloudflare.com')) {
@@ -1250,13 +1273,320 @@ async function main() {
     );
     const data = parseBody(res);
     check(
-      'Groq 401 -> SambaNova 400 -> CF 403 -> 502 ai_failed + detail 3 jalur',
+      'Groq 401 -> NVIDIA 400 -> CF 403 -> 502 ai_failed + detail 3 jalur',
       res.statusCode === 502 &&
         data &&
         data.error === 'ai_failed' &&
         data.message === 'AI gagal menjawab. Coba lagi sebentar lagi.' &&
-        data.detail === 'groq: 401; sambanova: 400; cloudflare: 403',
+        data.detail === 'groq: 401; nvidia: 400; cloudflare: 403',
       `(${res.statusCode} ${res.body})`
+    );
+  }
+
+  // 27. NVIDIA model cadangan: Scout 404 (model pensiun / tidak
+  //     ada) -> Nemotron 3.5 Super VL sukses -> 200 via NVIDIA,
+  //     Cloudflare TIDAK dipanggil.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    const modelsTried = [];
+    let cfCalls = 0;
+    global.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        const model = requestModel(init);
+        modelsTried.push(model);
+        if (model === 'meta/llama-4-scout-17b-16e-instruct') {
+          return { ok: false, status: 404, json: async () => ({}) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    items: [
+                      {
+                        name: 'Mie Pangsit Penuh',
+                        price: 14000,
+                        category: 'Makanan',
+                        description: 'Mie ayam.',
+                        crop: null,
+                        photoIndex: 0,
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        cfCalls += 1;
+        throw new Error('Tes 27: Cloudflare tidak boleh dipanggil bila model cadangan NVIDIA sukses');
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-nvidia-27',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA Scout 404 -> Super VL sukses -> 200, Cloudflare tidak dipanggil',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items[0].name === 'Mie Pangsit Penuh' &&
+        modelsTried.length === 2 &&
+        modelsTried[0] === 'meta/llama-4-scout-17b-16e-instruct' &&
+        modelsTried[1] === 'nvidia/nemotron-3.5-super-vl-120b-a12b' &&
+        cfCalls === 0,
+      `(${res.statusCode} models=${modelsTried.join(',')} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 28. NVIDIA 402 (pelajaran SambaNova: 402 BUKAN terminal) ->
+  //     fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        return { ok: false, status: 402, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                items: [
+                  {
+                    name: 'Mie Pangsit Penuh',
+                    price: 14000,
+                    category: 'Makanan',
+                    description: '',
+                    crop: null,
+                    photoIndex: 0,
+                  },
+                ],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-nvidia-28',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA 402 -> fallback Cloudflare -> 200',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items[0].name === 'Mie Pangsit Penuh',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 29. Diagnostik visi: tanpa key Groq + tanpa key NVIDIA ->
+  //     Cloudflare 500 -> 502 ai_failed + detail dua "skipped".
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.NVIDIA_API_KEY;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        throw new Error('Tes 29: NVIDIA tidak boleh dipanggil tanpa key');
+      }
+      if (u.includes('api.groq.com')) {
+        throw new Error('Tes 29: Groq tidak boleh dipanggil tanpa key');
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({ success: false, errors: [{ message: 'CF down' }] }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-diag-29',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Tanpa key Groq + NVIDIA -> CF 500 -> 502 ai_failed + detail skipped',
+      res.statusCode === 502 &&
+        data &&
+        data.error === 'ai_failed' &&
+        data.message === 'AI gagal menjawab. Coba lagi sebentar lagi.' &&
+        data.detail ===
+          'groq: skipped (no key); nvidia: skipped (no key); cloudflare: 500',
+      `(${res.statusCode} ${res.body})`
+    );
+  }
+
+  // 30. NVIDIA jawaban kosong -> fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{ message: { role: 'assistant', content: '   ' } }],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                items: [
+                  {
+                    name: 'Mie Pangsit Penuh',
+                    price: 14000,
+                    category: 'Makanan',
+                    description: '',
+                    crop: null,
+                    photoIndex: 0,
+                  },
+                ],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-nvidia-30',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA jawaban kosong -> fallback Cloudflare -> 200',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items[0].name === 'Mie Pangsit Penuh',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 31. NVIDIA receipt-expense -> 200 via NVIDIA, Cloudflare tidak dipanggil.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    let cfCalls = 0;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    entries: [
+                      {
+                        date: '2026-11-29',
+                        amount: 40000,
+                        category: 'Bahan',
+                        note: 'Belanja pasar',
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        cfCalls += 1;
+        throw new Error('Tes 31: Cloudflare tidak boleh dipanggil bila NVIDIA sukses');
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/receipt-expense',
+        body: JSON.stringify({ storeId: 'toko-nvidia-31', photos: [TINY_PNG] }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA receipt-expense -> 200 via NVIDIA, Cloudflare tidak dipanggil',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.entries) &&
+        data.entries.length === 1 &&
+        data.entries[0].amount === 40000 &&
+        cfCalls === 0,
+      `(${res.statusCode} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
     );
   }
 
@@ -1265,8 +1595,8 @@ async function main() {
   else process.env.GEMINI_API_KEY = originalKey;
   if (originalGroqKey === undefined) delete process.env.GROQ_API_KEY;
   else process.env.GROQ_API_KEY = originalGroqKey;
-  if (originalSambaKey === undefined) delete process.env.SAMBANOVA_API_KEY;
-  else process.env.SAMBANOVA_API_KEY = originalSambaKey;
+  if (originalNvidiaKey === undefined) delete process.env.NVIDIA_API_KEY;
+  else process.env.NVIDIA_API_KEY = originalNvidiaKey;
   if (originalAcct === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID;
   else process.env.CLOUDFLARE_ACCOUNT_ID = originalAcct;
   if (originalToken === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
