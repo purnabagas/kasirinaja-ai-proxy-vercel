@@ -626,7 +626,9 @@ async function callCloudflareFlux2Edit(env, opts) {
 // Teks biasa: Gemma 4 26B; baca foto: Gemma 4 26B (Vision).
 // Dipanggil lewat REST API publik (sama seperti gambar): POST
 // /accounts/{id}/ai/run/{model} dengan Bearer token.
-// Respons: JSON {success, result:{response:"..."}}.
+// Respons: JSON {success, result:{response:"..."}} (model lama) ATAU
+// {success, result:{choices:[{message:{content:"..."}}]}} gaya OpenAI
+// (Gemma 4 dan model baru lain) — keduanya dibaca (lihat di bawah).
 // max_tokens 4096: default Cloudflare hanya 256 token — terlalu pendek
 // untuk JSON analisis / impor menu. Mengembalikan string jawaban mentah;
 // pemanggil mengurai JSON-nya sendiri (extractJson).
@@ -671,6 +673,12 @@ async function callCloudflareText(env, opts) {
         messages,
         temperature: opts.temperature ?? 0.2,
         max_tokens: 4096,
+        // Gemma 4 adalah model reasoning: tanpa ini, "thinking" memakan
+        // seluruh budget token sehingga content kembali kosong
+        // (finish_reason = length). Hanya dikirim untuk model Gemma.
+        ...(model.includes('gemma')
+          ? { chat_template_kwargs: { enable_thinking: false } }
+          : {}),
       }),
       signal: controller.signal,
     });
@@ -703,12 +711,31 @@ async function callCloudflareText(env, opts) {
     throw new CloudflareApiError(msg);
   }
   const result = payload.result;
-  const response =
-    typeof result === 'string'
-      ? result
-      : isRecord(result) && typeof result.response === 'string'
-        ? result.response
-        : null;
+  // Bentuk jawaban berbeda per model:
+  // - Llama/GLM lama: result.response (string).
+  // - Gemma 4 (dan model baru lain): gaya OpenAI,
+  //   result.choices[0].message.content (string).
+  // Ambil yang pertama berisi teks non-kosong.
+  let response = null;
+  if (typeof result === 'string') {
+    response = result;
+  } else if (isRecord(result)) {
+    if (typeof result.response === 'string') response = result.response;
+    if (
+      (!response || response.trim().length === 0) &&
+      Array.isArray(result.choices) &&
+      result.choices.length > 0
+    ) {
+      const firstChoice = result.choices[0];
+      const content =
+        isRecord(firstChoice) &&
+        isRecord(firstChoice.message) &&
+        typeof firstChoice.message.content === 'string'
+          ? firstChoice.message.content
+          : null;
+      if (content) response = content;
+    }
+  }
   if (!response || response.trim().length === 0) {
     throw new CloudflareApiError(
       `Cloudflare tidak memberi jawaban teks (model ${model}).`,
