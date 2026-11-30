@@ -66,8 +66,8 @@
 
 // --- Model AI (hanya di sini; aplikasi tidak tahu) -------------------------
 // TEKS memakai Cloudflare Workers AI (GRATIS, 10.000 neuron/hari):
-//  - teks biasa: `@cf/zai-org/glm-4.7-flash` (GLM-4.7-Flash, multibahasa)
-//  - baca foto (impor menu/struk/pesanan): `@cf/meta/llama-3.2-11b-vision-instruct`
+//  - teks biasa: `@cf/meta/llama-3.1-8b-instruct-fast` (Llama 3.1 8B Fast)
+//  - baca foto (impor menu/struk/pesanan): `@cf/meta/llama-4-scout-17b-16e-instruct`
 //  Alasan pindah (30 Nov 2026): kuota gratis Gemini (~20 req/hari/model)
 //  habis/overload (429/503) — endpoint teks menjawab 502. Cloudflare
 //  gratis 10.000 neuron/hari, tanpa kartu.
@@ -78,6 +78,20 @@
 //  teks"). Diganti ke `@cf/zai-org/glm-4.7-flash` — pengganti resmi yang
 //  direkomendasikan Cloudflare, aktif, multibahasa (100+ bahasa,
 //  termasuk Indonesia), konteks 131K token.
+//  PERBAIKAN 30 Nov 2026 ~14:40 (Purna: "AI gagal menjawab karena
+//  batas waktu" + "Semua ai di cek lagi"): GLM-4.7-Flash ternyata
+//  TERLALU LAMBAT untuk JSON analisis — /promo-text 200 tapi 24 dtk,
+//  /sales-analysis + /bundle-suggestions + /revenue-forecast +
+//  /anomaly-alerts + /online-orders-import 504 ai_timeout (25-60 dtk),
+//  /promo-text + /price-suggestion 502 (jawaban kosong). Diganti ke
+//  `@cf/meta/llama-3.1-8b-instruct-fast` — varian cepat (speculative
+//  decoding) dari Llama 3.1 8B yang sama, terverifikasi AKTIF di katalog
+//  resmi Cloudflare 30 Nov 2026 (tanpa label Deprecated), gratis dalam
+//  jatah 10.000 neuron/hari yang sama. Visi juga diganti: Llama 3.2
+//  11B Vision mengembalikan HTTP 403 untuk akun ini (menu-import +
+//  receipt-expense 502) — diganti ke `@cf/meta/llama-4-scout-17b-16e-instruct`
+//  (penerus multimodal Meta, 131K konteks, Vision + function calling,
+//  terverifikasi AKTIF di katalog resmi 30 Nov 2026).
 //  FALLBACK: bila Cloudflare gagal (bukan timeout) dan GEMINI_API_KEY
 //  ada, teks dicoba sekali lagi lewat Gemini (`gemini-3.5-flash`).
 //  Butuh env CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN (token dengan
@@ -89,10 +103,10 @@
 const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.5-flash';
 const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image';
 const CF_TEXT_MODEL =
-  process.env.CLOUDFLARE_TEXT_MODEL || '@cf/zai-org/glm-4.7-flash';
+  process.env.CLOUDFLARE_TEXT_MODEL || '@cf/meta/llama-3.1-8b-instruct-fast';
 const CF_VISION_MODEL =
   process.env.CLOUDFLARE_VISION_MODEL ||
-  '@cf/meta/llama-3.2-11b-vision-instruct';
+  '@cf/meta/llama-4-scout-17b-16e-instruct';
 const CF_TEXT2IMG_MODEL =
   process.env.CLOUDFLARE_TEXT2IMG_MODEL ||
   '@cf/black-forest-labs/flux-1-schnell';
