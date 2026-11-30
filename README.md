@@ -44,6 +44,19 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
 > Llama) dan thinking-nya dimatikan (`chat_template_kwargs:
 > { enable_thinking: false }`) supaya budget token tidak habis dimakan
 > thinking — proxy kini membaca kedua bentuk jawaban.
+>
+> 30 Nov 2026 ~15:51 — VISI pindah ke Groq (perintah Purna: pakai yang
+> terbaik dari daftar free API yang dia share): `menu-import` dan
+> `receipt-expense` memanggil Groq DULUAN
+> (`meta-llama/llama-4-scout-17b-16e-instruct`, API OpenAI-compatible,
+> gratis tanpa kartu) — karena model visi Cloudflare Gemma 4 terlalu
+> lambat untuk ekstraksi menu yang panjang: `/menu-import` timeout 504
+> di batas Vercel 60 dtk, sudah dites foto asli maupun diperkecil
+> (bukan ukuran foto). Bila Groq gagal (non-200 / jawaban kosong /
+> timeout) atau key belum dipasang, jatuh ke Cloudflare Gemma 4 seperti
+> sebelumnya. Anggaran waktu visi: Groq 25 dtk + Cloudflare 30 dtk =
+> maks 55 dtk, di bawah batas 60 dtk Vercel. Endpoint teks (11 lainnya)
+> TIDAK berubah — tetap Cloudflare Gemma 4 + fallback Gemini.
 
 ## Cara deploy
 
@@ -65,6 +78,14 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
      Cloudflare gagal. Value: tempel kunci Gemini dari AI Studio (ikon
      salin — jangan ketik manual). Satu kunci untuk Production + Preview
      + Development (centang ketiganya).
+   - Name: `GROQ_API_KEY` — **opsional tapi SANGAT disarankan untuk
+     visi cepat** (tanpa ini, impor menu + baca struk tetap lewat
+     Cloudflare Gemma 4 yang lambat/timeout). Value: kunci gratis dari
+     [console.groq.com](https://console.groq.com) → API Keys → Create
+     API Key (daftar gratis, tanpa kartu). Satu kunci untuk Production
+     + Preview + Development (centang ketiganya). Free tier Groq:
+     ~1.000 request/hari dan ~200K token/hari per model (cek Limits di
+     console Groq — angka resmi bercampur Free vs Developer).
    - **Save** → **Deployments → ⋯ → Redeploy** (Environment Variable
      baru hanya berlaku setelah deploy ulang).
 4. Catat URL hasil deploy, contoh:
@@ -101,7 +122,7 @@ Tes lokal (tanpa Cloudflare/Gemini sungguhan, tanpa biaya):
 
 ```bash
 npm test
-# 11 tes: 405/204/404/503/400, analisis OK (mock Cloudflare), batas harian 429, validasi, fallback Gemini OK + gagal.
+# 17 skenario (18 pemeriksaan): 405/204/404/503/400, analisis OK (mock Cloudflare), batas harian 429, validasi, fallback Gemini OK + gagal, jawaban gaya OpenAI, + 6 skenario visi Groq (sukses, fallback saat 500/kosong/timeout, tanpa key, receipt-expense).
 ```
 
 ## Batasan yang jujur — baca sebelum memakai
