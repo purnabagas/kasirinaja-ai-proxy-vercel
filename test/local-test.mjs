@@ -22,6 +22,14 @@
 // 15. Groq jawaban kosong -> fallback Cloudflare -> 200
 // 16. receipt-expense via Groq -> 200 (Cloudflare tidak dipanggil)
 // 17. Groq timeout (AbortError) -> fallback Cloudflare -> 200
+// 18. SambaNova visi: menu-import dengan SAMBANOVA_API_KEY (tanpa
+//     GROQ_API_KEY) -> 200 via SambaNova, Groq + Cloudflare TIDAK dipanggil
+// 19. SambaNova gagal (500) -> fallback Cloudflare -> 200
+// 20. SambaNova 429 (limit harian habis) -> fallback Cloudflare -> 200
+// 21. Tanpa SAMBANOVA_API_KEY + tanpa GROQ_API_KEY -> langsung Cloudflare
+//     (SambaNova tidak dipanggil)
+// 22. Groq gagal (500) -> SambaNova sukses -> 200 (Cloudflare TIDAK dipanggil)
+// 23. SambaNova timeout (AbortError) -> fallback Cloudflare -> 200
 
 'use strict';
 
@@ -128,6 +136,7 @@ async function main() {
   const originalFetch = global.fetch;
   const originalKey = process.env.GEMINI_API_KEY;
   const originalGroqKey = process.env.GROQ_API_KEY;
+  const originalSambaKey = process.env.SAMBANOVA_API_KEY;
   const originalAcct = process.env.CLOUDFLARE_ACCOUNT_ID;
   const originalToken = process.env.CLOUDFLARE_API_TOKEN;
   const originalLimit = process.env.DAILY_ANALYSIS_LIMIT;
@@ -719,11 +728,394 @@ async function main() {
     );
   }
 
+  // 18. SambaNova visi: menu-import dengan SAMBANOVA_API_KEY (tanpa
+  //     GROQ_API_KEY) -> 200 via SambaNova, Groq + Cloudflare TIDAK
+  //     dipanggil.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    let cfCalls = 0;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.sambanova.ai')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    items: [
+                      {
+                        name: 'Mie Pangsit Penuh',
+                        price: 14000,
+                        category: 'Makanan',
+                        description: 'Mie ayam.',
+                        crop: null,
+                        photoIndex: 0,
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('api.groq.com')) {
+        throw new Error('Tes 18: Groq tidak boleh dipanggil tanpa key');
+      }
+      if (u.includes('api.cloudflare.com')) {
+        cfCalls += 1;
+        throw new Error('Tes 18: Cloudflare tidak boleh dipanggil bila SambaNova sukses');
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-samba-18',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'SambaNova menu-import -> 200 via SambaNova, Groq + Cloudflare tidak dipanggil',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items.length === 1 &&
+        data.items[0].name === 'Mie Pangsit Penuh' &&
+        data.items[0].price === 14000 &&
+        cfCalls === 0,
+      `(${res.statusCode} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 19. SambaNova gagal (500) -> fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.sambanova.ai')) {
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                items: [
+                  {
+                    name: 'Mie Pangsit Penuh',
+                    price: 14000,
+                    category: 'Makanan',
+                    description: '',
+                    crop: null,
+                    photoIndex: 0,
+                  },
+                ],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-samba-19',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'SambaNova gagal 500 -> fallback Cloudflare -> 200',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items[0].name === 'Mie Pangsit Penuh',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 20. SambaNova 429 (limit harian 20 req habis) -> fallback
+  //     Cloudflare -> 200 (bukan error ke aplikasi).
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.sambanova.ai')) {
+        return { ok: false, status: 429, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                items: [
+                  {
+                    name: 'Mie Pangsit Penuh',
+                    price: 14000,
+                    category: 'Makanan',
+                    description: '',
+                    crop: null,
+                    photoIndex: 0,
+                  },
+                ],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-samba-20',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'SambaNova 429 -> fallback Cloudflare -> 200',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items[0].name === 'Mie Pangsit Penuh',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 21. Tanpa SAMBANOVA_API_KEY + tanpa GROQ_API_KEY -> langsung
+  //     Cloudflare (SambaNova tidak dipanggil).
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.SAMBANOVA_API_KEY;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.sambanova.ai')) {
+        throw new Error('Tes 21: SambaNova tidak boleh dipanggil tanpa key');
+      }
+      if (u.includes('api.groq.com')) {
+        throw new Error('Tes 21: Groq tidak boleh dipanggil tanpa key');
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                items: [
+                  {
+                    name: 'Mie Pangsit Penuh',
+                    price: 14000,
+                    category: 'Makanan',
+                    description: '',
+                    crop: null,
+                    photoIndex: 0,
+                  },
+                ],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-samba-21',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Tanpa key Groq + SambaNova -> Cloudflare langsung -> 200',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items[0].name === 'Mie Pangsit Penuh',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 22. Groq gagal (500) -> SambaNova sukses -> 200 (Cloudflare TIDAK
+  //     dipanggil) — urutan rantai tiga jalur.
+  {
+    setCfCreds();
+    process.env.GROQ_API_KEY = 'dummy-groq-key-untuk-tes';
+    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    let cfCalls = 0;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.groq.com')) {
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      if (u.includes('api.sambanova.ai')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    items: [
+                      {
+                        name: 'Mie Pangsit Penuh',
+                        price: 14000,
+                        category: 'Makanan',
+                        description: 'Mie ayam.',
+                        crop: null,
+                        photoIndex: 0,
+                      },
+                    ],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        cfCalls += 1;
+        throw new Error('Tes 22: Cloudflare tidak boleh dipanggil bila SambaNova sukses');
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-samba-22',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Groq gagal 500 -> SambaNova sukses -> 200, Cloudflare tidak dipanggil',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items.length === 1 &&
+        data.items[0].name === 'Mie Pangsit Penuh' &&
+        cfCalls === 0,
+      `(${res.statusCode} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 23. SambaNova timeout (AbortError) -> fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.SAMBANOVA_API_KEY = 'dummy-sambanova-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('api.sambanova.ai')) {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                items: [
+                  {
+                    name: 'Mie Pangsit Penuh',
+                    price: 14000,
+                    category: 'Makanan',
+                    description: '',
+                    crop: null,
+                    photoIndex: 0,
+                  },
+                ],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/menu-import',
+        body: JSON.stringify({
+          storeId: 'toko-samba-23',
+          photos: [TINY_PNG],
+          categories: ['Makanan'],
+        }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'SambaNova timeout -> fallback Cloudflare -> 200',
+      res.statusCode === 200 &&
+        data &&
+        Array.isArray(data.items) &&
+        data.items[0].name === 'Mie Pangsit Penuh',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
   global.fetch = originalFetch;
   if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
   else process.env.GEMINI_API_KEY = originalKey;
   if (originalGroqKey === undefined) delete process.env.GROQ_API_KEY;
   else process.env.GROQ_API_KEY = originalGroqKey;
+  if (originalSambaKey === undefined) delete process.env.SAMBANOVA_API_KEY;
+  else process.env.SAMBANOVA_API_KEY = originalSambaKey;
   if (originalAcct === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID;
   else process.env.CLOUDFLARE_ACCOUNT_ID = originalAcct;
   if (originalToken === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
