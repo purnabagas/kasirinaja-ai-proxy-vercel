@@ -245,12 +245,13 @@ const ERR_NOT_CONFIGURED = (res) =>
   );
 const ERR_AI_FAILED = (res, detail) =>
   sendError(res, 'ai_failed', 'AI gagal menjawab. Coba lagi sebentar lagi.', 502, detail);
-const ERR_TIMEOUT = (res) =>
+const ERR_TIMEOUT = (res, detail) =>
   sendError(
     res,
     'ai_timeout',
     'AI terlalu lama menjawab. Coba lagi sebentar lagi.',
-    504
+    504,
+    detail
   );
 
 /** Ambil JSON dari teks jawaban model — tahan terhadap pagar
@@ -978,12 +979,57 @@ const GROQ_VISION_TIMEOUT_MS = 15_000;
 const SAMBANOVA_VISION_TIMEOUT_MS = 20_000;
 const CF_VISION_FALLBACK_TIMEOUT_MS = 15_000;
 
+/** Error rantai visi: semua provider gagal. Membawa ringkasan
+ *  percobaan tiap provider di `detail` (aman untuk dikirim ke klien)
+ *  dan `timedOut` (true bila kegagalan terakhir adalah timeout —
+ *  pemanggil membalas 504, bila bukan timeout membalas 502). */
+class VisionChainError extends Error {
+  constructor(detail, timedOut) {
+    super('vision chain failed');
+    this.name = 'VisionChainError';
+    this.detail = detail;
+    this.timedOut = timedOut;
+  }
+}
+
+/** Ubah error dari satu provider menjadi catatan pendek yang aman
+ *  untuk field `detail` — hanya nama provider, status HTTP / jenis
+ *  error, dan jatah waktu. TIDAK PERNAH berisi nilai key, header
+ *  Authorization, atau isi respons provider. Pesan error yang tidak
+ *  dikenal dipotong maks 60 karakter dan dibersihkan dari baris baru
+ *  / tanda kutip. `budgetMs` = jatah waktu provider itu (dipakai
+ *  untuk catatan timeout, mis. "timeout 15s"). */
+function describeVisionError(err, budgetMs) {
+  if (
+    err instanceof GroqTimeoutError ||
+    err instanceof SambaNovaTimeoutError ||
+    err instanceof CloudflareTimeoutError
+  ) {
+    return `timeout ${Math.round(budgetMs / 1000)}s`;
+  }
+  const msg = err instanceof Error ? err.message : '';
+  const http = /HTTP (\d{3})/.exec(msg);
+  if (http) return http[1];
+  if (msg === 'not_configured') return 'no key';
+  if (/tidak dapat dihubungi/.test(msg)) return 'unreachable';
+  if (/tidak berbentuk JSON/.test(msg)) return 'bad json';
+  if (/tidak memberi jawaban/.test(msg)) return 'empty';
+  const clean = msg.replace(/[\r\n"'`\\]+/g, ' ').trim().slice(0, 60);
+  return clean.length > 0 ? clean : 'error';
+}
+
 /** Visi: Groq dulu (bila key ada) → SambaNova (bila key ada) →
  *  Cloudflare Gemma 4 (jalur lama). Gagal apa pun di satu jalur
- *  (termasuk 429 limit harian dan 413 foto terlalu besar) → coba jalur
- *  berikutnya, bukan error ke aplikasi. Tanpa key sama sekali,
- *  langsung Cloudflare. */
+ *  (termasuk 401/400/429 limit harian dan 413 foto terlalu besar)
+ *  BUKAN terminal → coba jalur berikutnya, bukan error ke aplikasi.
+ *  Tanpa key sama sekali, langsung Cloudflare. Setiap percobaan
+ *  dicatat (nama provider + hasil pendek); bila semua jalur gagal,
+ *  catatan itu dilempar sebagai VisionChainError supaya respons
+ *  error ke aplikasi membawa field `detail` yang bisa didiagnosis
+ *  (contoh: "groq: skipped (no key); sambanova: 401; cloudflare:
+ *  timeout 15s"). */
 async function callVisionModel(env, opts) {
+  const attempts = [];
   const groqKey = env.GROQ_API_KEY;
   if (groqKey && groqKey.trim().length > 0) {
     try {
@@ -991,9 +1037,13 @@ async function callVisionModel(env, opts) {
         ...opts,
         timeoutMs: GROQ_VISION_TIMEOUT_MS,
       });
-    } catch {
-      // Abaikan — coba SambaNova di bawah.
+    } catch (err) {
+      attempts.push(
+        `groq: ${describeVisionError(err, GROQ_VISION_TIMEOUT_MS)}`
+      );
     }
+  } else {
+    attempts.push('groq: skipped (no key)');
   }
   const sambaKey = env.SAMBANOVA_API_KEY;
   if (sambaKey && sambaKey.trim().length > 0) {
@@ -1002,14 +1052,28 @@ async function callVisionModel(env, opts) {
         ...opts,
         timeoutMs: SAMBANOVA_VISION_TIMEOUT_MS,
       });
-    } catch {
-      // Abaikan — jatuh ke Cloudflare di bawah.
+    } catch (err) {
+      attempts.push(
+        `sambanova: ${describeVisionError(err, SAMBANOVA_VISION_TIMEOUT_MS)}`
+      );
     }
+  } else {
+    attempts.push('sambanova: skipped (no key)');
   }
-  return callCloudflareText(env, {
-    ...opts,
-    timeoutMs: CF_VISION_FALLBACK_TIMEOUT_MS,
-  });
+  try {
+    return await callCloudflareText(env, {
+      ...opts,
+      timeoutMs: CF_VISION_FALLBACK_TIMEOUT_MS,
+    });
+  } catch (err) {
+    attempts.push(
+      `cloudflare: ${describeVisionError(err, CF_VISION_FALLBACK_TIMEOUT_MS)}`
+    );
+    throw new VisionChainError(
+      attempts.join('; '),
+      err instanceof CloudflareTimeoutError
+    );
+  }
 }
 
 // --- Handler endpoint --------------------------------------------------------
@@ -1821,6 +1885,15 @@ async function handler(req, res) {
           res,
           'Data yang dikirim tidak lengkap — periksa lagi lalu coba.'
         );
+      }
+      if (err instanceof VisionChainError) {
+        // Rantai visi gagal di semua provider — `detail` berisi
+        // ringkasan percobaan tiap provider (aman untuk klien).
+        // Pesan ramah Bahasa Indonesia di ERR_TIMEOUT / ERR_AI_FAILED
+        // tidak diubah.
+        return err.timedOut
+          ? ERR_TIMEOUT(res, err.detail)
+          : ERR_AI_FAILED(res, err.detail);
       }
       if (err instanceof GeminiTimeoutError) return ERR_TIMEOUT(res);
       if (err instanceof GeminiApiError) {
