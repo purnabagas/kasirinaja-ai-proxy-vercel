@@ -50,6 +50,25 @@
 //     (no key); nvidia: skipped (no key); cloudflare: 500"
 // 30. NVIDIA jawaban kosong -> fallback Cloudflare -> 200
 // 31. NVIDIA receipt-expense -> 200 via NVIDIA, Cloudflare tidak dipanggil
+// 32. TEKS via NVIDIA sukses: sales-analysis -> 200 via NVIDIA
+//     (Llama 4 Scout), Cloudflare + Gemini TIDAK dipanggil
+// 33. NVIDIA teks 429 -> fallback Cloudflare -> 200
+// 34. NVIDIA teks 500 -> fallback Cloudflare -> 200
+// 35. NVIDIA teks timeout (AbortError) -> fallback Cloudflare -> 200
+// 36. NVIDIA teks jawaban kosong -> fallback Cloudflare -> 200
+// 37. Tanpa NVIDIA_API_KEY -> teks langsung Cloudflare (NVIDIA
+//     tidak dipanggil)
+// 38. NVIDIA teks model cadangan: Scout 404 -> Nemotron sukses ->
+//     200 via NVIDIA, Cloudflare TIDAK dipanggil
+// 39. Diagnostik teks: NVIDIA 401 -> Cloudflare timeout -> Gemini
+//     timeout -> 504 ai_timeout + field `detail` rantai teks,
+//     tanpa key di respons
+// 40. Diagnostik teks: NVIDIA 401 -> Cloudflare 500 -> Gemini 429
+//     -> 502 ai_failed + field `detail` rantai teks
+// 41. Diagnostik teks: tanpa key NVIDIA + Gemini -> Cloudflare 500
+//     -> 502 ai_failed + field `detail` "skipped (no key)"
+// 42. product-complete: teks via NVIDIA + gambar via Cloudflare
+//     FLUX -> 200 (gambar tetap Cloudflare)
 
 'use strict';
 
@@ -1587,6 +1606,586 @@ async function main() {
         data.entries[0].amount === 40000 &&
         cfCalls === 0,
       `(${res.statusCode} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 32. TEKS via NVIDIA sukses: /sales-analysis dengan NVIDIA_API_KEY
+  //     -> 200 via NVIDIA (Llama 4 Scout), Cloudflare + Gemini TIDAK
+  //     dipanggil.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    let cfCalls = 0;
+    let nvidiaModel = '';
+    global.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        nvidiaModel = requestModel(init);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    summary: 'Penjualan minggu ini naik.',
+                    findings: ['Mie Pangsit Jumbo paling laris.'],
+                    suggestions: ['Tambah stok Bakso.'],
+                    stockAlerts: [{ name: 'Bakso Sapi', daysLeft: 2 }],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        cfCalls += 1;
+        throw new Error('Tes 32: Cloudflare tidak boleh dipanggil bila NVIDIA sukses');
+      }
+      if (u.includes('generativelanguage.googleapis.com')) {
+        throw new Error('Tes 32: Gemini tidak boleh dipanggil bila NVIDIA sukses');
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/sales-analysis',
+        body: JSON.stringify({ storeId: 'toko-teks-32', period: '7d', transactionCount: 10 }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Teks sales-analysis -> 200 via NVIDIA (Scout), CF + Gemini tidak dipanggil',
+      res.statusCode === 200 &&
+        data &&
+        data.summary === 'Penjualan minggu ini naik.' &&
+        nvidiaModel === 'meta/llama-4-scout-17b-16e-instruct' &&
+        cfCalls === 0,
+      `(${res.statusCode} model=${nvidiaModel} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 33. NVIDIA teks 429 (limit menit habis) -> fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        return { ok: false, status: 429, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                summary: 'Penjualan minggu ini naik.',
+                findings: [],
+                suggestions: [],
+                stockAlerts: [],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/sales-analysis',
+        body: JSON.stringify({ storeId: 'toko-teks-33', period: '7d', transactionCount: 10 }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA teks 429 -> fallback Cloudflare -> 200',
+      res.statusCode === 200 && data && data.summary === 'Penjualan minggu ini naik.',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 34. NVIDIA teks 500 -> fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        return { ok: false, status: 500, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                summary: 'Penjualan minggu ini naik.',
+                findings: [],
+                suggestions: [],
+                stockAlerts: [],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/sales-analysis',
+        body: JSON.stringify({ storeId: 'toko-teks-34', period: '7d', transactionCount: 10 }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA teks 500 -> fallback Cloudflare -> 200',
+      res.statusCode === 200 && data && data.summary === 'Penjualan minggu ini naik.',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 35. NVIDIA teks timeout (AbortError) -> fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                summary: 'Penjualan minggu ini naik.',
+                findings: [],
+                suggestions: [],
+                stockAlerts: [],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/sales-analysis',
+        body: JSON.stringify({ storeId: 'toko-teks-35', period: '7d', transactionCount: 10 }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA teks timeout -> fallback Cloudflare -> 200',
+      res.statusCode === 200 && data && data.summary === 'Penjualan minggu ini naik.',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 36. NVIDIA teks jawaban kosong -> fallback Cloudflare -> 200.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{ message: { role: 'assistant', content: '   ' } }],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                summary: 'Penjualan minggu ini naik.',
+                findings: [],
+                suggestions: [],
+                stockAlerts: [],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/sales-analysis',
+        body: JSON.stringify({ storeId: 'toko-teks-36', period: '7d', transactionCount: 10 }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA teks jawaban kosong -> fallback Cloudflare -> 200',
+      res.statusCode === 200 && data && data.summary === 'Penjualan minggu ini naik.',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 37. Tanpa NVIDIA_API_KEY -> teks langsung Cloudflare (NVIDIA
+  //     tidak dipanggil).
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.NVIDIA_API_KEY;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        throw new Error('Tes 37: NVIDIA tidak boleh dipanggil tanpa key');
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              response: JSON.stringify({
+                summary: 'Penjualan minggu ini naik.',
+                findings: [],
+                suggestions: [],
+                stockAlerts: [],
+              }),
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/sales-analysis',
+        body: JSON.stringify({ storeId: 'toko-teks-37', period: '7d', transactionCount: 10 }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Tanpa NVIDIA_API_KEY -> teks langsung Cloudflare -> 200',
+      res.statusCode === 200 && data && data.summary === 'Penjualan minggu ini naik.',
+      `(${res.statusCode} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 38. NVIDIA teks model cadangan: Scout 404 (model pensiun) ->
+  //     Nemotron 3.5 Super VL sukses -> 200 via NVIDIA, Cloudflare
+  //     TIDAK dipanggil.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    let cfCalls = 0;
+    let modelsTried = [];
+    global.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        const model = requestModel(init);
+        modelsTried.push(model);
+        if (model === 'meta/llama-4-scout-17b-16e-instruct') {
+          return { ok: false, status: 404, json: async () => ({}) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    summary: 'Penjualan minggu ini naik.',
+                    findings: [],
+                    suggestions: [],
+                    stockAlerts: [],
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        cfCalls += 1;
+        throw new Error('Tes 38: Cloudflare tidak boleh dipanggil bila model cadangan sukses');
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/sales-analysis',
+        body: JSON.stringify({ storeId: 'toko-teks-38', period: '7d', transactionCount: 10 }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA teks Scout 404 -> Nemotron sukses -> 200, Cloudflare tidak dipanggil',
+      res.statusCode === 200 &&
+        data &&
+        data.summary === 'Penjualan minggu ini naik.' &&
+        modelsTried.length === 2 &&
+        modelsTried[0] === 'meta/llama-4-scout-17b-16e-instruct' &&
+        modelsTried[1] === 'nvidia/nemotron-3.5-super-vl-120b-a12b' &&
+        cfCalls === 0,
+      `(${res.statusCode} models=${modelsTried.join(',')} cfCalls=${cfCalls} ${res.body.slice(0, 120)})`
+    );
+  }
+
+  // 39. Diagnostik teks: NVIDIA 401 -> Cloudflare timeout -> Gemini
+  //     timeout -> 504 ai_timeout + field `detail` rantai teks,
+  //     message tetap ramah, tanpa key di respons.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.GEMINI_API_KEY = 'dummy-key-untuk-tes';
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        return { ok: false, status: 401, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      if (u.includes('generativelanguage.googleapis.com')) {
+        const err = new Error('The operation was aborted.');
+        err.name = 'AbortError';
+        throw err;
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/sales-analysis',
+        body: JSON.stringify({ storeId: 'toko-diag-teks-39', period: '7d', transactionCount: 10 }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA 401 -> CF timeout -> Gemini timeout -> 504 ai_timeout + detail rantai teks',
+      res.statusCode === 504 &&
+        data &&
+        data.error === 'ai_timeout' &&
+        data.message === 'AI terlalu lama menjawab. Coba lagi sebentar lagi.' &&
+        data.detail === 'nvidia: 401; cloudflare: timeout 10s; gemini: timeout 5s',
+      `(${res.statusCode} ${res.body})`
+    );
+    check(
+      'Detail 504 teks tidak membocorkan nilai key',
+      !res.body.includes('dummy-nvidia-key-untuk-tes') &&
+        !res.body.includes('dummy-key-untuk-tes'),
+      `(${res.body})`
+    );
+  }
+
+  // 40. Diagnostik teks: NVIDIA 401 -> Cloudflare 500 -> Gemini 429
+  //     -> 502 ai_failed + field `detail` rantai teks.
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    process.env.GEMINI_API_KEY = 'dummy-key-untuk-tes';
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        return { ok: false, status: 401, json: async () => ({}) };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({ success: false, errors: [{ message: 'CF down' }] }),
+        };
+      }
+      if (u.includes('generativelanguage.googleapis.com')) {
+        return { ok: false, status: 429, json: async () => ({}) };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/sales-analysis',
+        body: JSON.stringify({ storeId: 'toko-diag-teks-40', period: '7d', transactionCount: 10 }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'NVIDIA 401 -> CF 500 -> Gemini 429 -> 502 ai_failed + detail rantai teks',
+      res.statusCode === 502 &&
+        data &&
+        data.error === 'ai_failed' &&
+        data.message === 'AI gagal menjawab. Coba lagi sebentar lagi.' &&
+        data.detail === 'nvidia: 401; cloudflare: 500; gemini: 429',
+      `(${res.statusCode} ${res.body})`
+    );
+  }
+
+  // 41. Diagnostik teks: tanpa key NVIDIA + tanpa key Gemini ->
+  //     Cloudflare 500 -> 502 ai_failed + field `detail`
+  //     "nvidia: skipped (no key); cloudflare: 500; gemini: skipped
+  //     (no key)".
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.NVIDIA_API_KEY;
+    global.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        throw new Error('Tes 41: NVIDIA tidak boleh dipanggil tanpa key');
+      }
+      if (u.includes('generativelanguage.googleapis.com')) {
+        throw new Error('Tes 41: Gemini tidak boleh dipanggil tanpa key');
+      }
+      if (u.includes('api.cloudflare.com')) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({ success: false, errors: [{ message: 'CF down' }] }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/sales-analysis',
+        body: JSON.stringify({ storeId: 'toko-diag-teks-41', period: '7d', transactionCount: 10 }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'Tanpa key NVIDIA + Gemini -> CF 500 -> 502 + detail skipped',
+      res.statusCode === 502 &&
+        data &&
+        data.error === 'ai_failed' &&
+        data.detail ===
+          'nvidia: skipped (no key); cloudflare: 500; gemini: skipped (no key)',
+      `(${res.statusCode} ${res.body})`
+    );
+  }
+
+  // 42. product-complete: teks via NVIDIA + gambar via Cloudflare
+  //     FLUX -> 200 (gambar tetap Cloudflare, tidak pindah ke NVIDIA).
+  {
+    setCfCreds();
+    delete process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    process.env.NVIDIA_API_KEY = 'dummy-nvidia-key-untuk-tes';
+    let imageCalls = 0;
+    let nvidiaModel = '';
+    global.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes('integrate.api.nvidia.com')) {
+        nvidiaModel = requestModel(init);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    category: 'Makanan',
+                    priceEstimate: 14000,
+                    description: 'Mie ayam gurih.',
+                  }),
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (u.includes('api.cloudflare.com')) {
+        imageCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            result: {
+              image:
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+            },
+          }),
+        };
+      }
+      throw new Error('URL tak dikenal di mock: ' + u);
+    };
+    const res = mockRes();
+    await handler(
+      mockReq({
+        url: '/product-complete',
+        body: JSON.stringify({ name: 'Mie Pangsit Penuh', categories: ['Makanan'] }),
+      }),
+      res
+    );
+    const data = parseBody(res);
+    check(
+      'product-complete teks NVIDIA + gambar Cloudflare -> 200',
+      res.statusCode === 200 &&
+        data &&
+        data.category === 'Makanan' &&
+        data.priceEstimate === 14000 &&
+        typeof data.imageDataUrl === 'string' &&
+        data.imageDataUrl.startsWith('data:image/jpeg;base64,') &&
+        nvidiaModel === 'meta/llama-4-scout-17b-16e-instruct' &&
+        imageCalls === 1,
+      `(${res.statusCode} model=${nvidiaModel} imageCalls=${imageCalls} ${res.body.slice(0, 120)})`
     );
   }
 
