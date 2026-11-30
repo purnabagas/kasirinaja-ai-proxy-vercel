@@ -66,8 +66,8 @@
 
 // --- Model AI (hanya di sini; aplikasi tidak tahu) -------------------------
 // TEKS memakai Cloudflare Workers AI (GRATIS, 10.000 neuron/hari):
-//  - teks biasa: `@cf/meta/llama-3.1-8b-instruct-fast` (Llama 3.1 8B Fast)
-//  - baca foto (impor menu/struk/pesanan): `@cf/meta/llama-4-scout-17b-16e-instruct`
+//  - teks biasa: `@cf/google/gemma-4-26b-a4b-it` (Gemma 4, MoE 26B/~4B aktif)
+//  - baca foto (impor menu/struk/pesanan): `@cf/google/gemma-4-26b-a4b-it` (sama — Vision)
 //  Alasan pindah (30 Nov 2026): kuota gratis Gemini (~20 req/hari/model)
 //  habis/overload (429/503) — endpoint teks menjawab 502. Cloudflare
 //  gratis 10.000 neuron/hari, tanpa kartu.
@@ -78,20 +78,26 @@
 //  teks"). Diganti ke `@cf/zai-org/glm-4.7-flash` — pengganti resmi yang
 //  direkomendasikan Cloudflare, aktif, multibahasa (100+ bahasa,
 //  termasuk Indonesia), konteks 131K token.
-//  PERBAIKAN 30 Nov 2026 ~14:40 (Purna: "AI gagal menjawab karena
-//  batas waktu" + "Semua ai di cek lagi"): GLM-4.7-Flash ternyata
-//  TERLALU LAMBAT untuk JSON analisis — /promo-text 200 tapi 24 dtk,
-//  /sales-analysis + /bundle-suggestions + /revenue-forecast +
-//  /anomaly-alerts + /online-orders-import 504 ai_timeout (25-60 dtk),
-//  /promo-text + /price-suggestion 502 (jawaban kosong). Diganti ke
-//  `@cf/meta/llama-3.1-8b-instruct-fast` — varian cepat (speculative
-//  decoding) dari Llama 3.1 8B yang sama, terverifikasi AKTIF di katalog
-//  resmi Cloudflare 30 Nov 2026 (tanpa label Deprecated), gratis dalam
-//  jatah 10.000 neuron/hari yang sama. Visi juga diganti: Llama 3.2
-//  11B Vision mengembalikan HTTP 403 untuk akun ini (menu-import +
-//  receipt-expense 502) — diganti ke `@cf/meta/llama-4-scout-17b-16e-instruct`
-//  (penerus multimodal Meta, 131K konteks, Vision + function calling,
-//  terverifikasi AKTIF di katalog resmi 30 Nov 2026).
+//  PERBAIKAN 30 Nov 2026 ~14:50 (putaran 2 — Purna: "AI gagal menjawab
+//  karena batas waktu" + "Semua ai di cek lagi"): Llama 3.1 8B Fast GAGAL
+//  di lapangan — /promo-text 502 "Cloudflare tidak memberi jawaban teks"
+//  dalam 1,2-1,3 dtk (2x), jawaban KOSONG seperti Llama 3.1 yang
+//  didepresiasi. Llama 4 Scout juga GAGAL untuk visi — /menu-import
+//  FUNCTION_INVOCATION_TIMEOUT di batas Vercel 60 dtk (model memproses
+//  tapi terlalu lambat). Diganti ke `@cf/google/gemma-4-26b-a4b-it`
+//  (Gemma 4, Google) untuk TEKS DAN VISI — MoE 26B total / ~4B aktif
+//  (cepat, "26B knowledge at close to 4B speed"), konteks 256K,
+//  Function calling + Reasoning + Vision, terverifikasi ADA di katalog
+//  resmi Cloudflare (developers.cloudflare.com/workers-ai/models,
+//  dicek 30 Nov 2026) dan di halaman harga resmi (murah: 9.091 neuron
+//  in / 27.273 out per 1 jt token, dalam jatah gratis 10.000/hari).
+//  CATATAN: Gemma 3 12B (`@cf/google/gemma-3-12b-it`) TIDAK dipakai —
+//  tidak ada di katalog resmi saat ini (didepresiasi Cloudflare 30 Mei
+//  2026 menurut changelog 8 Mei 2026); Gemma 4 juga direkomendasikan
+//  panduan resmi untuk "Image understanding". Bila Gemma 4 gagal,
+//  kandidat berikutnya: teks `@cf/meta/llama-3.2-3b-instruct` (3B,
+//  sangat cepat, ada di katalog); visi `@cf/meta/llama-3.2-11b-vision-instruct`
+//  (ada di katalog, tapi pernah 403 untuk akun ini).
 //  FALLBACK: bila Cloudflare gagal (bukan timeout) dan GEMINI_API_KEY
 //  ada, teks dicoba sekali lagi lewat Gemini (`gemini-3.5-flash`).
 //  Butuh env CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN (token dengan
@@ -103,10 +109,10 @@
 const TEXT_MODEL = process.env.GEMINI_TEXT_MODEL || 'gemini-3.5-flash';
 const IMAGE_MODEL = process.env.GEMINI_IMAGE_MODEL || 'gemini-3.1-flash-lite-image';
 const CF_TEXT_MODEL =
-  process.env.CLOUDFLARE_TEXT_MODEL || '@cf/meta/llama-3.1-8b-instruct-fast';
+  process.env.CLOUDFLARE_TEXT_MODEL || '@cf/google/gemma-4-26b-a4b-it';
 const CF_VISION_MODEL =
   process.env.CLOUDFLARE_VISION_MODEL ||
-  '@cf/meta/llama-4-scout-17b-16e-instruct';
+  '@cf/google/gemma-4-26b-a4b-it';
 const CF_TEXT2IMG_MODEL =
   process.env.CLOUDFLARE_TEXT2IMG_MODEL ||
   '@cf/black-forest-labs/flux-1-schnell';
@@ -617,7 +623,7 @@ async function callCloudflareFlux2Edit(env, opts) {
 
 // --- Panggilan teks ke Cloudflare Workers AI (GRATIS) ----------------------
 // Dipakai SEMUA endpoint teks (dulu Gemini — kuota gratisnya habis).
-// Teks biasa: Llama 3.1 8B Instruct; baca foto: Llama 3.2 11B Vision.
+// Teks biasa: Gemma 4 26B; baca foto: Gemma 4 26B (Vision).
 // Dipanggil lewat REST API publik (sama seperti gambar): POST
 // /accounts/{id}/ai/run/{model} dengan Bearer token.
 // Respons: JSON {success, result:{response:"..."}}.
