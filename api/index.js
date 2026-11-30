@@ -31,15 +31,17 @@
 //    dipasang; tanpa key, visi tetap lewat Cloudflare Gemma 4.
 //  - Sama untuk kunci NVIDIA NIM: HANYA dari
 //    `process.env.NVIDIA_API_KEY`. NVIDIA dipakai untuk VISI
-//    bila key dipasang (setelah Groq, sebelum Cloudflare).
+//    bila key dipasang (setelah Groq, sebelum Cloudflare) dan,
+//    sejak putaran 8 (1 Des 2026), untuk TEKS juga (jalur utama,
+//    sebelum Cloudflare).
 //    (SambaNova DIHAPUS dari rantai 30 Nov 2026 ~23:00 —
 //    DIPASTIKAN berbayar: API menjawab 402 Payment Required,
 //    akun pay-as-you-go tanpa kredit; kode SambaNova dihapus.)
 //  - Nama model AI HANYA ada di file ini — aplikasi tidak tahu model
 //    apa yang dipakai, supaya ganti model tidak butuh rebuild aplikasi.
 //  - Foto / data toko TIDAK DISIMPAN: diteruskan ke model AI
-//    (Cloudflare, atau Gemini bila fallback) untuk satu panggilan,
-//    lalu dibuang. Yang disimpan (di memori, maks. 1 hari)
+//    (NVIDIA, Cloudflare, atau Gemini bila fallback) untuk satu
+//    panggilan, lalu dibuang. Yang disimpan (di memori, maks. 1 hari)
 //    hanya PENGHITUNG batas pemakaian (angka saja, tanpa isi data).
 //  - Jangan pernah mencatat (log) isi foto, isi data toko, atau kunci.
 //
@@ -74,8 +76,19 @@
 'use strict';
 
 // --- Model AI (hanya di sini; aplikasi tidak tahu) -------------------------
-// TEKS memakai Cloudflare Workers AI (GRATIS, 10.000 neuron/hari):
-//  - teks biasa: `@cf/google/gemma-4-26b-a4b-it` (Gemma 4, MoE 26B/~4B aktif)
+// TEKS memakai NVIDIA NIM dulu (GRATIS, prototyping — putaran 8,
+// 1 Des 2026, perintah Purna "Oke kerjakan"), lalu Cloudflare
+// Workers AI (`@cf/google/gemma-4-26b-a4b-it`, Gemma 4, 10.000
+// neuron/hari) sebagai fallback, lalu Gemini sebagai penyelamat
+// terakhir (kuota gratisnya sudah habis 30 Nov 2026).
+//  - teks biasa: NVIDIA `meta/llama-4-scout-17b-16e-instruct`
+//    (Llama 4 Scout — di galeri NIM tercatat sebagai model Text
+//    Generation juga, dan sudah terverifikasi live untuk visi di
+//    round 7: /menu-import 200 dalam 14,9 dtk), cadangan
+//    `nvidia/nemotron-3.5-super-vl-120b-a12b` bila Scout menjawab
+//    400/404/410. Alasan pindah: NVIDIA tanpa batas harian (maks
+//    ~40 req/menit) dan lebih cepat dari Gemma 4; neuron Cloudflare
+//    jadi hemat untuk gambar (FLUX).
 //  - baca foto (impor menu + baca struk): Groq
 //    `meta-llama/llama-4-scout-17b-16e-instruct` DULUAN bila GROQ_API_KEY
 //    ada, lalu NVIDIA NIM (`meta/llama-4-scout-17b-16e-instruct`, model
@@ -125,8 +138,9 @@
 //  kandidat berikutnya: teks `@cf/meta/llama-3.2-3b-instruct` (3B,
 //  sangat cepat, ada di katalog); visi `@cf/meta/llama-3.2-11b-vision-instruct`
 //  (ada di katalog, tapi pernah 403 untuk akun ini).
-//  FALLBACK: bila Cloudflare gagal (bukan timeout) dan GEMINI_API_KEY
-//  ada, teks dicoba sekali lagi lewat Gemini (`gemini-3.5-flash`).
+//  FALLBACK (round 8): rantai teks = NVIDIA dulu, bila gagal
+//  Cloudflare Gemma 4, bila gagal juga Gemini (`gemini-3.5-flash`)
+//  sebagai penyelamat terakhir bila GEMINI_API_KEY ada.
 //  Butuh env CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN (token dengan
 //  izin Workers AI Read + Edit). Bila model berubah lagi, ganti lewat
 //  env di bawah (tanpa ubah kode) atau SATU baris di sini.
@@ -177,6 +191,24 @@ const NVIDIA_VISION_MODEL =
   process.env.NVIDIA_VISION_MODEL || 'meta/llama-4-scout-17b-16e-instruct';
 const NVIDIA_VISION_MODEL_FALLBACK =
   process.env.NVIDIA_VISION_MODEL_FALLBACK ||
+  'nvidia/nemotron-3.5-super-vl-120b-a12b';
+
+// Teks via NVIDIA NIM (GRATIS, prototyping — putaran 8, 1 Des 2026,
+// perintah Purna "Oke kerjakan"). Model utama SAMA dengan visi:
+// `meta/llama-4-scout-17b-16e-instruct` (Llama 4 Scout 17B — di
+// galeri NIM tercatat sebagai model Text Generation juga, dan sudah
+// terverifikasi live di round 7 untuk visi: /menu-import 200 dalam
+// 14,9 dtk; model teks murni yang lebih besar — mis. 70B — akan
+// lebih lambat, jadi tidak dipilih). Cadangan
+// `nvidia/nemotron-3.5-super-vl-120b-a12b` (Nemotron 3.5 Super VL,
+// chat model juga, Free Endpoint terverifikasi 28 Nov 2026).
+// JANGAN pakai Maverick (pensiun dari hosted API 27 Jul 2026).
+// Bisa diganti lewat env NVIDIA_TEXT_MODEL /
+// NVIDIA_TEXT_MODEL_FALLBACK tanpa ubah kode.
+const NVIDIA_TEXT_MODEL =
+  process.env.NVIDIA_TEXT_MODEL || 'meta/llama-4-scout-17b-16e-instruct';
+const NVIDIA_TEXT_MODEL_FALLBACK =
+  process.env.NVIDIA_TEXT_MODEL_FALLBACK ||
   'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
 const GEMINI_API_BASE_URL_DEFAULT =
@@ -806,30 +838,239 @@ async function callCloudflareText(env, opts) {
   return response;
 }
 
-/** Teks AI: Cloudflare dulu; bila gagal (BUKAN timeout) dan kunci
- *  Gemini ada, coba Gemini sekali sebagai penyelamat. Timeout tidak
- *  di-retry — dua kali timeout bisa melewati batas 60 dtk Vercel. */
-async function callTextModel(env, opts) {
+/** Error rantai teks: semua provider gagal. Membawa ringkasan
+ *  percobaan tiap provider di `detail` (aman untuk dikirim ke klien)
+ *  dan `timedOut` (true bila kegagalan terakhir adalah timeout —
+ *  pemanggil membalas 504, bila bukan timeout membalas 502).
+ *  Cerminan VisionChainError untuk rantai teks (round 8). */
+class TextChainError extends Error {
+  constructor(detail, timedOut) {
+    super('text chain failed');
+    this.name = 'TextChainError';
+    this.detail = detail;
+    this.timedOut = timedOut;
+  }
+}
+
+/** Anggaran waktu teks (round 8): NVIDIA 10 dtk + Cloudflare 10 dtk
+ *  + Gemini sisa (min 5 dtk) = maks 25 dtk untuk endpoint teks biasa
+ *  (timeoutMs handler 25 dtk); untuk impor pesanan (60 dtk) Gemini
+ *  dapat sisa lebih besar, tapi total rantai DIBATASI 55 dtk supaya
+ *  tetap di bawah batas 60 dtk Vercel. NVIDIA dapat jatah pertama
+ *  karena dialah jalur utama sekarang; Cloudflare 10 dtk cukup untuk
+ *  teks Gemma 4 (biasanya 2–10 dtk); Gemini hanya penyelamat terakhir
+ *  (kuotanya sudah habis, biasanya langsung 429). */
+const NVIDIA_TEXT_TIMEOUT_MS = 10_000;
+const CF_TEXT_FALLBACK_TIMEOUT_MS = 10_000;
+const GEMINI_TEXT_MIN_TIMEOUT_MS = 5_000;
+const TEXT_CHAIN_MAX_TOTAL_MS = 55_000;
+
+/** Satu panggilan teks ke NVIDIA NIM dengan SATU model. Mengembalikan
+ *  string jawaban mentah. Mendukung foto (impor pesanan online bisa
+ *  mengirim screenshot) — Scout multimodal, jadi foto diteruskan
+ *  seperti di jalur visi. */
+async function callNvidiaTextOnce(env, opts, model, timeoutMs) {
+  const hasPhotos = Array.isArray(opts.photos) && opts.photos.length > 0;
+  let messages;
+  if (hasPhotos) {
+    const content = [{ type: 'text', text: opts.prompt }];
+    for (const photo of opts.photos) {
+      content.push({
+        type: 'image_url',
+        image_url: { url: `data:${photo.mimeType};base64,${photo.data}` },
+      });
+    }
+    messages = [{ role: 'user', content }];
+  } else {
+    messages = [{ role: 'user', content: opts.prompt }];
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res;
   try {
-    return await callCloudflareText(env, opts);
+    res = await fetch(`${NVIDIA_API_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${env.NVIDIA_API_KEY.trim()}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: opts.temperature ?? 0.2,
+        max_tokens: 4096,
+      }),
+      signal: controller.signal,
+    });
   } catch (err) {
-    if (err instanceof CloudflareTimeoutError) throw err;
-    const key = env.GEMINI_API_KEY;
-    if (!key || key.trim().length === 0) throw err;
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new NvidiaTimeoutError('NVIDIA terlalu lama menjawab.');
+    }
+    throw new NvidiaApiError('NVIDIA tidak dapat dihubungi.');
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) {
+    throw new NvidiaApiError(`NVIDIA menjawab HTTP ${res.status}.`, res.status);
+  }
+  let payload;
+  try {
+    payload = await res.json();
+  } catch {
+    throw new NvidiaApiError('Jawaban NVIDIA tidak berbentuk JSON.');
+  }
+  const contentOut =
+    isRecord(payload) &&
+    Array.isArray(payload.choices) &&
+    payload.choices.length > 0 &&
+    isRecord(payload.choices[0]) &&
+    isRecord(payload.choices[0].message) &&
+    typeof payload.choices[0].message.content === 'string'
+      ? payload.choices[0].message.content
+      : null;
+  if (!contentOut || contentOut.trim().length === 0) {
+    throw new NvidiaApiError('NVIDIA tidak memberi jawaban teks.');
+  }
+  return contentOut;
+}
+
+/** Satu panggilan teks ke NVIDIA NIM. Mencoba model utama dulu; bila
+ *  model itu menjawab 400/404/410 (model tidak tersedia / pensiun),
+ *  coba sekali model cadangan dengan sisa jatah waktu. Kegagalan lain
+ *  (429 limit, 500, timeout, jawaban kosong) langsung dilempar ke
+ *  rantai — bukan coba model cadangan, karena limit/error itu berlaku
+ *  di tingkat akun, bukan model. Cerminan callNvidiaVision untuk teks. */
+async function callNvidiaText(env, opts) {
+  const apiKey = env.NVIDIA_API_KEY;
+  if (!apiKey || apiKey.trim().length === 0) {
+    throw new NvidiaApiError('not_configured');
+  }
+  const models = [NVIDIA_TEXT_MODEL, NVIDIA_TEXT_MODEL_FALLBACK].filter(
+    (m, i, arr) => m && arr.indexOf(m) === i
+  );
+  const startedAt = Date.now();
+  let lastErr = null;
+  for (let i = 0; i < models.length; i++) {
+    const elapsedMs = Date.now() - startedAt;
+    const remainingMs = opts.timeoutMs - elapsedMs;
+    // Model cadangan hanya dicoba bila masih ada jatah waktu yang layak.
+    if (i > 0 && remainingMs < 5_000) break;
+    try {
+      return await callNvidiaTextOnce(
+        env,
+        opts,
+        models[i],
+        i === 0 ? opts.timeoutMs : remainingMs
+      );
+    } catch (err) {
+      lastErr = err;
+      const status = err instanceof NvidiaApiError ? err.status : null;
+      const isLast = i === models.length - 1;
+      if (
+        !isLast &&
+        (status === 400 || status === 404 || status === 410)
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr ?? new NvidiaApiError('NVIDIA tidak memberi jawaban.');
+}
+
+/** Teks AI (round 8, 1 Des 2026): NVIDIA NIM dulu (Llama 4 Scout),
+ *  lalu Cloudflare Gemma 4, lalu Gemini sebagai penyelamat terakhir.
+ *  Gagal apa pun di satu jalur (termasuk 401/429/500/timeout/jawaban
+ *  kosong) BUKAN terminal → coba jalur berikutnya, bukan error ke
+ *  aplikasi. Tanpa key NVIDIA, langsung Cloudflare seperti dulu.
+ *  Setiap percobaan dicatat; bila semua jalur gagal, catatan itu
+ *  dilempar sebagai TextChainError supaya respons error membawa
+ *  field `detail` (contoh: "nvidia: 401; cloudflare: timeout 10s;
+ *  gemini: skipped (no key)"). */
+async function callTextModel(env, opts) {
+  const budgetMs = opts.timeoutMs || 25_000;
+  const attempts = [];
+  let lastTimedOut = false;
+  const isTimeoutError = (err) =>
+    err instanceof NvidiaTimeoutError ||
+    err instanceof CloudflareTimeoutError ||
+    err instanceof GeminiTimeoutError;
+
+  // 1. NVIDIA NIM (primary).
+  const nvidiaBudgetMs = Math.min(NVIDIA_TEXT_TIMEOUT_MS, budgetMs);
+  const nvidiaKey = env.NVIDIA_API_KEY;
+  if (nvidiaKey && nvidiaKey.trim().length > 0 && nvidiaBudgetMs > 0) {
+    try {
+      return await callNvidiaText(env, {
+        ...opts,
+        timeoutMs: nvidiaBudgetMs,
+      });
+    } catch (err) {
+      attempts.push(
+        `nvidia: ${describeVisionError(err, nvidiaBudgetMs)}`
+      );
+      lastTimedOut = isTimeoutError(err);
+    }
+  } else {
+    attempts.push('nvidia: skipped (no key)');
+  }
+
+  // 2. Cloudflare Gemma 4 (fallback).
+  const cfBudgetMs = Math.min(
+    CF_TEXT_FALLBACK_TIMEOUT_MS,
+    Math.max(0, budgetMs - nvidiaBudgetMs)
+  );
+  if (cfBudgetMs >= GEMINI_TEXT_MIN_TIMEOUT_MS) {
+    try {
+      return await callCloudflareText(env, {
+        ...opts,
+        timeoutMs: cfBudgetMs,
+      });
+    } catch (err) {
+      attempts.push(
+        `cloudflare: ${describeVisionError(err, cfBudgetMs)}`
+      );
+      lastTimedOut = isTimeoutError(err);
+    }
+  } else {
+    attempts.push('cloudflare: skipped (no budget)');
+  }
+
+  // 3. Gemini (penyelamat terakhir).
+  const geminiBudgetMs = Math.min(
+    budgetMs - nvidiaBudgetMs - cfBudgetMs,
+    TEXT_CHAIN_MAX_TOTAL_MS - nvidiaBudgetMs - cfBudgetMs
+  );
+  const geminiKey = env.GEMINI_API_KEY;
+  if (
+    geminiKey &&
+    geminiKey.trim().length > 0 &&
+    geminiBudgetMs >= GEMINI_TEXT_MIN_TIMEOUT_MS
+  ) {
     try {
       const parts = await callGemini(env, {
         kind: 'text',
-        timeoutMs: opts.timeoutMs,
+        timeoutMs: geminiBudgetMs,
         prompt: opts.prompt,
         photos: opts.photos,
       });
       const text = geminiTextPart(parts);
       if (text) return text;
-    } catch {
-      // Abaikan — lempar error Cloudflare asal.
+      attempts.push('gemini: empty');
+      lastTimedOut = false;
+    } catch (err) {
+      attempts.push(
+        `gemini: ${describeVisionError(err, geminiBudgetMs)}`
+      );
+      lastTimedOut = isTimeoutError(err);
     }
-    throw err;
+  } else if (!geminiKey || geminiKey.trim().length === 0) {
+    attempts.push('gemini: skipped (no key)');
+  } else {
+    attempts.push('gemini: skipped (no budget)');
   }
+
+  throw new TextChainError(attempts.join('; '), lastTimedOut);
 }
 
 // --- Panggilan visi ke Groq (GRATIS, tercepat) -----------------------------
@@ -1074,12 +1315,14 @@ class VisionChainError extends Error {
  *  Authorization, atau isi respons provider. Pesan error yang tidak
  *  dikenal dipotong maks 60 karakter dan dibersihkan dari baris baru
  *  / tanda kutip. `budgetMs` = jatah waktu provider itu (dipakai
- *  untuk catatan timeout, mis. "timeout 15s"). */
+ *  untuk catatan timeout, mis. "timeout 15s"). Dipakai rantai visi
+ *  DAN rantai teks (round 8) — namanya historis dari round 6. */
 function describeVisionError(err, budgetMs) {
   if (
     err instanceof GroqTimeoutError ||
     err instanceof NvidiaTimeoutError ||
-    err instanceof CloudflareTimeoutError
+    err instanceof CloudflareTimeoutError ||
+    err instanceof GeminiTimeoutError
   ) {
     return `timeout ${Math.round(budgetMs / 1000)}s`;
   }
@@ -1945,7 +2188,8 @@ async function handler(req, res) {
 
     const ctx = {
       env,
-      // Teks: Cloudflare Workers AI dulu, fallback Gemini (callTextModel).
+      // Teks: NVIDIA NIM dulu, fallback Cloudflare Gemma 4, lalu
+      // Gemini (callTextModel, round 8).
       text: (opts) => callTextModel(env, opts),
       // Visi (menu-import + receipt-expense): Groq dulu, lalu NVIDIA NIM,
       // fallback Cloudflare Gemma 4 (callVisionModel).
@@ -1967,6 +2211,13 @@ async function handler(req, res) {
         // ringkasan percobaan tiap provider (aman untuk klien).
         // Pesan ramah Bahasa Indonesia di ERR_TIMEOUT / ERR_AI_FAILED
         // tidak diubah.
+        return err.timedOut
+          ? ERR_TIMEOUT(res, err.detail)
+          : ERR_AI_FAILED(res, err.detail);
+      }
+      if (err instanceof TextChainError) {
+        // Rantai teks gagal di semua provider (round 8) — `detail`
+        // berisi ringkasan percobaan tiap provider (aman untuk klien).
         return err.timedOut
           ? ERR_TIMEOUT(res, err.detail)
           : ERR_AI_FAILED(res, err.detail);
