@@ -83,6 +83,27 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
 > Cloudflare 10 dtk = maks 50 dtk, di bawah batas 60 dtk Vercel.
 > Endpoint teks (11 lainnya) TIDAK berubah — tetap Cloudflare
 > Gemma 4 + fallback Gemini.
+>
+> 1 Des 2026 ~00:06 — TEKS pindah ke NVIDIA NIM (perintah Purna:
+> "Oke kerjakan", putaran 8): semua endpoint teks (`sales-analysis`,
+> `assistant-chat`, `promo-text`, `price-suggestion`,
+> `stock-forecast`, `bundle-suggestions`, `revenue-forecast`,
+> `anomaly-alerts`, `online-orders-import`, dan bagian teks
+> `product-complete`) memanggil NVIDIA NIM dulu
+> (`meta/llama-4-scout-17b-16e-instruct`, Llama 4 Scout — di galeri
+> NIM tercatat sebagai model Text Generation juga, dan sudah
+> terverifikasi live untuk visi di round 7: /menu-import 200 dalam
+> 14,9 dtk; cadangan `nvidia/nemotron-3.5-super-vl-120b-a12b` bila
+> Scout menjawab 400/404/410), lalu Cloudflare Gemma 4, lalu Gemini
+> sebagai penyelamat terakhir. Anggaran waktu teks: NVIDIA 10 dtk +
+> Cloudflare 10 dtk + Gemini sisa (min 5 dtk) = maks 25 dtk untuk
+> endpoint teks biasa, maks 55 dtk untuk impor pesanan (60 dtk) —
+> di bawah batas 60 dtk Vercel. Gagal apa pun di satu jalur (401/
+> 429/500/timeout/jawaban kosong) → coba jalur berikutnya; bila
+> semua gagal, error 504/502 membawa field `detail` rantai teks
+> (lihat "Diagnostik kegagalan teks"). GAMBAR tidak berubah — tetap
+> Cloudflare FLUX (jatah gambar NVIDIA dilaporkan lebih kecil,
+> 1.000/bulan, dan img2img untuk foto pengguna belum terverifikasi).
 
 ## Diagnostik kegagalan visi
 
@@ -104,6 +125,25 @@ Cara baca (format `nama: hasil` per provider, urutan Groq → NVIDIA → Cloudfl
 - `unreachable` / `bad json` / `empty` — provider tidak memberi jawaban yang bisa dipakai.
 - `504 ai_timeout` = semua jalur habis waktu; `502 ai_failed` = jalur terakhir gagal bukan karena waktu.
 - Gagal di satu provider (termasuk 401/400/429/413) BUKAN terminal — proxy selalu mencoba jalur berikutnya.
+- `detail` TIDAK PERNAH berisi nilai key atau isi respons provider.
+
+## Diagnostik kegagalan teks
+
+Bila endpoint teks (`/sales-analysis`, `/assistant-chat`,
+`/promo-text`, dan lain-lain) gagal, respons error membawa field
+`detail` berisi ringkasan percobaan tiap provider, contoh:
+
+```json
+{"error": "ai_timeout", "message": "AI terlalu lama menjawab. Coba lagi sebentar lagi.", "detail": "nvidia: 401; cloudflare: timeout 10s; gemini: timeout 5s"}
+```
+
+Cara baca (format `nama: hasil` per provider, urutan NVIDIA → Cloudflare → Gemini):
+
+- `skipped (no key)` — key provider itu belum dipasang di Vercel.
+- `skipped (no budget)` — sisa jatah waktu habis sebelum giliran provider itu.
+- `401` — key ditolak provider; `429` — limit provider habis (NVIDIA: maks ~40 req/menit).
+- `timeout Ns` — provider kehabisan jatah waktunya (NVIDIA 10 dtk, Cloudflare 10 dtk, Gemini 5 dtk untuk endpoint 25 dtk).
+- `504 ai_timeout` = kegagalan terakhir adalah timeout; `502 ai_failed` = kegagalan terakhir bukan karena waktu.
 - `detail` TIDAK PERNAH berisi nilai key atau isi respons provider.
 
 ## Cara deploy
@@ -137,8 +177,9 @@ Cara baca (format `nama: hasil` per provider, urutan Groq → NVIDIA → Cloudfl
      **Catatan 30 Nov 2026: pendaftaran Groq untuk akun ini DITOLAK
      (`signup_blocked`) — tidak ada key; Groq tetap jalur pertama bila
      suatu saat key didapat.**
-   - Name: `NVIDIA_API_KEY` — **jalur visi aktif saat ini** (Groq
-     ditolak pendaftarannya, SambaNova berbayar). Value: kunci NIM
+   - Name: `NVIDIA_API_KEY` — **jalur visi + teks aktif saat ini**
+     (sejak putaran 8, 1 Des 2026; Groq ditolak pendaftarannya,
+     SambaNova berbayar). Value: kunci NIM
      dari [build.nvidia.com](https://build.nvidia.com) → API Keys →
      Generate API Key (daftar gratis, verifikasi nomor telepon;
      key "KasirInAja" dibuat 30 Nov 2026, berlaku sampai
@@ -183,7 +224,7 @@ Tes lokal (tanpa Cloudflare/Gemini sungguhan, tanpa biaya):
 
 ```bash
 npm test
-# 31 skenario (33 pemeriksaan): 405/204/404/503/400, analisis OK (mock Cloudflare), batas harian 429, validasi, fallback Gemini OK + gagal, jawaban gaya OpenAI, + 6 skenario visi Groq (sukses, fallback saat 500/kosong/timeout, tanpa key, receipt-expense), + 6 skenario visi NVIDIA (sukses, fallback saat 500/429/timeout, tanpa key, rantai Groq gagal → NVIDIA sukses), + 3 skenario diagnostik visi (NVIDIA 401 → Cloudflare timeout = 504 + detail; NVIDIA 401 → Cloudflare 500 = 502 + detail; Groq 401 → NVIDIA 400 → Cloudflare 403 = 502 + detail 3 jalur), + 5 skenario baru NVIDIA (model cadangan Scout 404 → Super VL sukses; 402 → fallback; tanpa key Groq + NVIDIA → detail skipped; jawaban kosong → fallback; receipt-expense via NVIDIA).
+# 42 skenario (45 pemeriksaan): 405/204/404/503/400, analisis OK (mock Cloudflare), batas harian 429, validasi, fallback Gemini OK + gagal, jawaban gaya OpenAI, + 6 skenario visi Groq (sukses, fallback saat 500/kosong/timeout, tanpa key, receipt-expense), + 6 skenario visi NVIDIA (sukses, fallback saat 500/429/timeout, tanpa key, rantai Groq gagal → NVIDIA sukses), + 3 skenario diagnostik visi (NVIDIA 401 → Cloudflare timeout = 504 + detail; NVIDIA 401 → Cloudflare 500 = 502 + detail; Groq 401 → NVIDIA 400 → Cloudflare 403 = 502 + detail 3 jalur), + 5 skenario baru NVIDIA (model cadangan Scout 404 → Super VL sukses; 402 → fallback; tanpa key Groq + NVIDIA → detail skipped; jawaban kosong → fallback; receipt-expense via NVIDIA), + 11 skenario baru teks NVIDIA (sukses via Scout; fallback saat 429/500/timeout/kosong; tanpa key; model cadangan Scout 404 → Super VL sukses; 3 diagnostik teks 504/502 + detail; product-complete teks NVIDIA + gambar Cloudflare).
 ```
 
 ## Batasan yang jujur — baca sebelum memakai
