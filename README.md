@@ -57,6 +57,22 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
 > sebelumnya. Anggaran waktu visi: Groq 25 dtk + Cloudflare 30 dtk =
 > maks 55 dtk, di bawah batas 60 dtk Vercel. Endpoint teks (11 lainnya)
 > TIDAK berubah — tetap Cloudflare Gemma 4 + fallback Gemini.
+>
+> 30 Nov 2026 ~15:57 — Groq DITOLAK pendaftarannya untuk akun ini
+> (`signup_blocked`, Ref 6588d2115fd58dfe1ff07e2f80559d70) — TIDAK ADA
+> key Groq. VISI pindah ke SambaNova (jalur aktif): `menu-import` dan
+> `receipt-expense` memanggil SambaNova (`gemma-4-31B-it`, Gemma 4 31B
+> multimodal, API OpenAI-compatible, gratis tanpa kartu — free tier 20
+> req/hari/model, 20 RPM, 200K token/hari; model terverifikasi di daftar
+> live https://api.sambanova.ai/v1/models 30 Nov 2026). Urutan visi
+> sekarang: Groq (bila key ada) → SambaNova (bila key ada) → Cloudflare
+> Gemma 4; gagal apa pun di satu jalur (termasuk 429 limit harian dan
+> 413 foto terlalu besar) → coba jalur berikutnya. Anggaran waktu visi:
+> Groq 15 dtk + SambaNova 20 dtk + Cloudflare 15 dtk = maks 50 dtk, di
+> bawah batas 60 dtk Vercel. Catatan jujur: model SambaNova berstatus
+> PREVIEW (bisa berubah/dihapus sewaktu-waktu) dan key-nya berlaku
+> 3 bulan (habis ~akhir Feb 2027) — perpanjang dari console SambaNova
+> sebelum habis.
 
 ## Cara deploy
 
@@ -86,6 +102,15 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
      + Preview + Development (centang ketiganya). Free tier Groq:
      ~1.000 request/hari dan ~200K token/hari per model (cek Limits di
      console Groq — angka resmi bercampur Free vs Developer).
+     **Catatan 30 Nov 2026: pendaftaran Groq untuk akun ini DITOLAK
+     (`signup_blocked`) — tidak ada key; Groq tetap jalur pertama bila
+     suatu saat key didapat.**
+   - Name: `SAMBANOVA_API_KEY` — **jalur visi aktif saat ini** (Groq
+     ditolak pendaftarannya). Value: kunci gratis dari
+     [cloud.sambanova.ai](https://cloud.sambanova.ai) → API Keys →
+     Create API Key (daftar gratis, tanpa kartu; key berlaku 3 bulan).
+     Satu kunci untuk Production + Preview + Development (centang
+     ketiganya). Free tier: 20 req/hari/model, 20 RPM, 200K token/hari.
    - **Save** → **Deployments → ⋯ → Redeploy** (Environment Variable
      baru hanya berlaku setelah deploy ulang).
 4. Catat URL hasil deploy, contoh:
@@ -122,7 +147,7 @@ Tes lokal (tanpa Cloudflare/Gemini sungguhan, tanpa biaya):
 
 ```bash
 npm test
-# 17 skenario (18 pemeriksaan): 405/204/404/503/400, analisis OK (mock Cloudflare), batas harian 429, validasi, fallback Gemini OK + gagal, jawaban gaya OpenAI, + 6 skenario visi Groq (sukses, fallback saat 500/kosong/timeout, tanpa key, receipt-expense).
+# 23 skenario (24 pemeriksaan): 405/204/404/503/400, analisis OK (mock Cloudflare), batas harian 429, validasi, fallback Gemini OK + gagal, jawaban gaya OpenAI, + 6 skenario visi Groq (sukses, fallback saat 500/kosong/timeout, tanpa key, receipt-expense), + 6 skenario visi SambaNova (sukses, fallback saat 500/429/timeout, tanpa key, rantai Groq gagal → SambaNova sukses).
 ```
 
 ## Batasan yang jujur — baca sebelum memakai
