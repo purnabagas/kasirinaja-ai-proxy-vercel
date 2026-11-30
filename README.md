@@ -25,7 +25,7 @@ Kontrak lengkap: `../hidden_files/AI-PROXY-CONTRACT.md`.
 
 > 30 Nov 2026 — TEKS + GAMBAR via Cloudflare Workers AI (gratis):
 > `product-complete` menghasilkan foto produk dan `product-photo-cleanup`
-> aktif. **Teks pindah dari Gemini ke Cloudflare** (Llama 3.1 8B; baca foto
+> aktif. **Teks pindah dari Gemini ke Cloudflare** (GLM-4.7-Flash; baca foto
 > Llama 3.2 11B Vision) karena kuota gratis Gemini (~20 req/hari/model)
 > habis/overload — endpoint teks menjawab 502. Gemini tetap ada sebagai
 > fallback bila Cloudflare gagal. Cloudflare gratis 10.000 neuron/hari
@@ -118,7 +118,7 @@ npm test
    ganti satu baris `IMAGE_MODEL` di `api/index.js` bila sudah tidak
    tersedia (aplikasi tidak perlu rebuild).
 5. **Kuota gratis Cloudflare yang berlaku.** Tanpa kartu, Workers AI
-   gratis 10.000 neuron/hari (reset 00:00 UTC) — teks Llama 8B dan
+   gratis 10.000 neuron/hari (reset 00:00 UTC) — teks GLM-4.7-Flash dan
    gambar FLUX sama-sama memakai jatah ini. Batas proxy (50/50 per toko
    per hari) tetap ditegakkan seperti di atas. Fallback Gemini memakai
    kuota gratis proyek yang kuncinya dipasang (~20 req/hari/model);
