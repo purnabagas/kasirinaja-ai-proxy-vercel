@@ -79,7 +79,7 @@ const CF_TEXT2IMG_MODEL =
   '@cf/black-forest-labs/flux-1-schnell';
 const CF_IMG2IMG_MODEL =
   process.env.CLOUDFLARE_IMG2IMG_MODEL ||
-  '@cf/runwayml/stable-diffusion-v1-5-img2img';
+  '@cf/black-forest-labs/flux-2-klein-4b';
 
 const GEMINI_API_BASE_URL_DEFAULT =
   'https://generativelanguage.googleapis.com';
@@ -489,6 +489,79 @@ async function callCloudflareImage(env, opts) {
         Authorization: `Bearer ${token.trim()}`,
       },
       body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new CloudflareTimeoutError('Cloudflare terlalu lama menjawab.');
+    }
+    throw new CloudflareApiError('Cloudflare tidak dapat dihubungi.');
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) {
+    throw new CloudflareApiError(`Cloudflare menjawab HTTP ${res.status}.`);
+  }
+  let payload;
+  try {
+    payload = await res.json();
+  } catch {
+    throw new CloudflareApiError('Jawaban Cloudflare tidak berbentuk JSON.');
+  }
+  if (!isRecord(payload) || payload.success === false) {
+    const firstErr =
+      Array.isArray(payload?.errors) && payload.errors.length > 0
+        ? payload.errors[0]
+        : null;
+    const msg =
+      isRecord(firstErr) && typeof firstErr.message === 'string'
+        ? firstErr.message
+        : 'Cloudflare menolak pembuatan gambar.';
+    throw new CloudflareApiError(msg);
+  }
+  const image = payload.result && payload.result.image;
+  if (typeof image !== 'string' || image.length === 0) {
+    throw new CloudflareApiError('Cloudflare tidak memberi gambar.');
+  }
+  return { mimeType: 'image/jpeg', data: image };
+}
+
+/** Edit foto via FLUX-2 (multipart/form-data). Model SD 1.5 img2img
+ *  (JSON) sudah tidak bisa dipakai — Cloudflare menolaknya (HTTP 403,
+ *  model dibatasi). FLUX-2-klein menerima gambar referensi lewat
+ *  `input_image_0` (biner) + prompt. Respons JSON {result:{image}}.
+ *  Mengembalikan {mimeType:'image/jpeg', data:'<base64>'} atau throw. */
+async function callCloudflareFlux2Edit(env, opts) {
+  const accountId = env.CLOUDFLARE_ACCOUNT_ID;
+  const token = env.CLOUDFLARE_API_TOKEN;
+  if (
+    !accountId ||
+    accountId.trim().length === 0 ||
+    !token ||
+    token.trim().length === 0
+  ) {
+    throw new CloudflareApiError('not_configured');
+  }
+  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId.trim()}/ai/run/${CF_IMG2IMG_MODEL}`;
+  const form = new FormData();
+  form.append('prompt', opts.prompt);
+  const bytes = Buffer.from(opts.photo.data, 'base64');
+  form.append(
+    'input_image_0',
+    new Blob([bytes], { type: opts.photo.mimeType || 'image/jpeg' }),
+    'input.jpg',
+  );
+  form.append('guidance', '7.5');
+  form.append('width', '1024');
+  form.append('height', '1024');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token.trim()}` },
+      body: form,
       signal: controller.signal,
     });
   } catch (err) {
@@ -1144,8 +1217,9 @@ async function handleProductPhotoCleanup(body, ctx) {
   const photo = parseImageDataUrl(body.photo);
   if (!photo) throw new Error('bad_request:photo');
   const productName = asNonEmptyString(body.productName) ?? 'produk';
-  const imageResult = await ctx.cloudflare({
-    mode: 'img2img',
+  // Edit via FLUX-2 (multipart). Model SD 1.5 img2img (JSON) ditolak
+  // Cloudflare (403), jadi cleanup pindah ke FLUX-2-klein.
+  const imageResult = await callCloudflareFlux2Edit(ctx.env, {
     timeoutMs: 50_000,
     photo,
     prompt:
